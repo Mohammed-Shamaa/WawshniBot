@@ -511,9 +511,29 @@ public sealed class MoodleBrowserService(
                         await uploadButton.ClickAsync();
 
                         var selectButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("select this file|choose this file|اختيار هذا الملف|اختيار الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
-                        if (await selectButton.CountAsync() > 0) await selectButton.ClickAsync();
-                        else if (await page.Locator(".filepicker, [data-region='filepicker'], [role='dialog']").CountAsync() > 0)
-                            return new(false, "رفع Moodle الملف، لكن لم يظهر زر تأكيد اختياره؛ لم يتم حفظ التسليم.");
+                        if (await selectButton.CountAsync() > 0 && await selectButton.IsVisibleAsync())
+                            await selectButton.ClickAsync();
+
+                        // On this Moodle theme, "Upload this file" closes the picker and inserts
+                        // the uploaded file into the assignment's manager; no separate Select button appears.
+                        var uploadedFileVisible = false;
+                        for (var attempt = 0; attempt < 24; attempt++)
+                        {
+                            uploadedFileVisible = await page.EvaluateAsync<bool>("""
+                            expectedName => {
+                              const form = document.querySelector('#mform1') || document.querySelector('form[action*="editsubmission"]') || document.querySelector('form');
+                              const manager = form?.querySelector('[data-fieldtype="filemanager"], [data-region*="filemanager"], .filemanager, .filemanager-container, .fm-content');
+                              if (!manager) return false;
+                              const expected = expectedName.toLocaleLowerCase();
+                              return [manager, ...manager.querySelectorAll('*')].some(element =>
+                                [element.innerText, element.textContent, element.getAttribute('title'), element.getAttribute('aria-label'), element.getAttribute('data-filename'), element.getAttribute('data-title')]
+                                  .some(value => value?.toLocaleLowerCase().includes(expected)));
+                            }
+                            """, Path.GetFileName(fileName));
+                            if (uploadedFileVisible) break;
+                            await page.WaitForTimeoutAsync(250);
+                        }
+                        if (!uploadedFileVisible) return new(false, "لم يظهر الملف المرفوع داخل مدير ملفات الواجب في Moodle؛ لم يتم حفظ التغييرات.");
                     }
                     else
                     {
