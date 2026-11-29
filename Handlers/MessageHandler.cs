@@ -932,7 +932,8 @@ public sealed class MessageHandler(
                 ? $"حد Moodle الظاهر: {FormatBytes(Math.Min(info.MaxFileBytes.Value, MaxAssignmentFileBytes))}"
                 : $"لم يظهر حد Moodle؛ حد الاستلام في البوت {FormatBytes(MaxAssignmentFileBytes)}";
             var instruction = asksPdf ? "تعليمات الواجب تذكر PDF؛ تأكد أن ملفك PDF." : "";
-            await reply(chatId, $"{instruction} أرفق الملف كـ Document. الامتدادات المقبولة: {accepted}. {maxSize}. سأعرض معاينة وأطلب تأكيدك قبل التسليم.", cancellationToken);
+            var maxFiles = info.MaxFiles > 0 ? $" الحد الأقصى لعدد الملفات: {info.MaxFiles}." : "";
+            await reply(chatId, $"{instruction} أرفق الملف كـ Document. الامتدادات المقبولة: {accepted}. {maxSize}.{maxFiles} سأعرض معاينة وأطلب تأكيدك قبل التسليم.", cancellationToken);
         }
     }
 

@@ -416,21 +416,22 @@ public sealed class MoodleBrowserService(
                   const textInputs = [...form.querySelectorAll('textarea, [contenteditable="true"], iframe')];
                   const text = textInputs.some(e => /onlinetext|editor|text/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.className || '')));
                   const fileInput = form.querySelector('input[type="file"]');
-                  const fileRegion = form.querySelector('[data-fieldtype="filemanager"], [data-fieldtype="filepicker"], [data-region*="filemanager"]');
+                  const fileRegion = form.querySelector('[data-fieldtype="filemanager"], [data-fieldtype="filepicker"], [data-region*="filemanager"], .filemanager, .filemanager-container, .fm-content');
                   const files = !!fileInput || !!fileRegion;
-                  const accept = fileInput?.getAttribute('accept') || form.querySelector('[data-filetypes]')?.getAttribute('data-filetypes') || '';
+                  const accept = fileInput?.getAttribute('accept') || form.querySelector('[data-filetypes]')?.getAttribute('data-filetypes') || fileRegion?.getAttribute('data-filetypes') || '';
                   const extensions = [...new Set(accept.match(/\.[a-z0-9]+/gi) || [])].map(x => x.toLowerCase());
                   const labels = form.innerText || '';
-                  const maxText = labels.match(/(?:maximum file size|max file size|أقصى حجم للملف)[^\d]{0,30}(\d+(?:[.,]\d+)?)\s*(bytes?|b|kib?|mib?|gib?|ميغا\s?بايت|ميجابايت|كيلوبايت|بايت)/i);
+                  const maxText = labels.match(/(?:maximum file size|max file size|أقصى حجم للملف)[^\d]{0,40}(\d+(?:[.,]\d+)?)\s*(bytes?|b|kib?|kb|mib?|mb|gib?|gb|ميغا\s?بايت|ميجابايت|كيلوبايت|بايت)/i);
                   let labelledBytes = 0;
                   if (maxText) {
                     const amount = Number(maxText[1].replace(',', '.'));
                     const unit = maxText[2].toLowerCase();
-                    const multiplier = /^(g|gi|gib)|جيجا/.test(unit) ? 1024 ** 3 : /^(m|mi|mib)|ميغا|ميجا/.test(unit) ? 1024 ** 2 : /^(k|ki|kib)|كيلو/.test(unit) ? 1024 : 1;
+                    const multiplier = /^(g|gi|gib|gb)|جيجا/.test(unit) ? 1024 ** 3 : /^(m|mi|mib|mb)|ميغا|ميجا/.test(unit) ? 1024 ** 2 : /^(k|ki|kib|kb)|كيلو/.test(unit) ? 1024 : 1;
                     labelledBytes = Math.floor(amount * multiplier);
                   }
                   const maxBytes = Number(fileInput?.getAttribute('data-maxbytes') || form.querySelector('[data-maxbytes]')?.getAttribute('data-maxbytes') || labelledBytes);
-                  const maxFiles = Number(fileInput?.getAttribute('data-maxfiles') || form.querySelector('[data-maxfiles]')?.getAttribute('data-maxfiles') || 0);
+                  const visibleMaxFiles = labels.match(/(?:maximum number of files|max(?:imum)? files|أقصى عدد(?: للملفات)?)[^\d]{0,30}(\d+)/i);
+                  const maxFiles = Number(fileInput?.getAttribute('data-maxfiles') || form.querySelector('[data-maxfiles]')?.getAttribute('data-maxfiles') || visibleMaxFiles?.[1] || 0);
                   return JSON.stringify({text, files, extensions, maxBytes, maxFiles});
                 }
                 """);
@@ -488,9 +489,38 @@ public sealed class MoodleBrowserService(
                 else
                 {
                     if (fileBytes is null || fileBytes.Length == 0 || string.IsNullOrWhiteSpace(fileName)) return new(false, "الملف غير صالح.");
-                    var input = page.Locator("form input[type='file']").First;
-                    if (await input.CountAsync() == 0) return new(false, "حقل رفع الملفات غير موجود في نموذج Moodle.");
-                    await input.SetInputFilesAsync(new FilePayload { Name = Path.GetFileName(fileName), MimeType = mimeType ?? "application/octet-stream", Buffer = fileBytes });
+                    var payload = new FilePayload { Name = Path.GetFileName(fileName), MimeType = mimeType ?? "application/octet-stream", Buffer = fileBytes };
+                    var addFile = page.Locator("form .fp-btn-add, form [data-action='add-file'], form [data-action='addfile']").First;
+                    if (await addFile.CountAsync() > 0)
+                    {
+                        // Moodle's standard filemanager exposes its upload input only after opening the file picker.
+                        await addFile.ClickAsync();
+
+                        var uploadRepository = page.GetByText(new System.Text.RegularExpressions.Regex("^(upload a file|رفع ملف|رفع ملف جديد)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)).Last;
+                        if (await uploadRepository.CountAsync() == 0)
+                            uploadRepository = page.Locator(".fp-repo[data-repository='upload'], [data-repository='upload']").Last;
+                        if (await uploadRepository.CountAsync() == 0) return new(false, "تعذر فتح مستودع رفع الملفات في Moodle؛ لم يتم الحفظ.");
+                        await uploadRepository.ClickAsync();
+
+                        var pickerInput = page.Locator("input[type='file']").Last;
+                        if (await pickerInput.CountAsync() == 0) return new(false, "فتح Moodle نافذة الملفات لكن حقل اختيار الملف غير موجود؛ لم يتم الحفظ.");
+                        await pickerInput.SetInputFilesAsync(payload);
+
+                        var uploadButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("upload this file|رفع هذا الملف|رفع الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
+                        if (await uploadButton.CountAsync() == 0) return new(false, "اختير الملف لكن زر الرفع داخل Moodle غير موجود؛ لم يتم الحفظ.");
+                        await uploadButton.ClickAsync();
+
+                        var selectButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("select this file|choose this file|اختيار هذا الملف|اختيار الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
+                        if (await selectButton.CountAsync() > 0) await selectButton.ClickAsync();
+                        else if (await page.Locator(".filepicker, [data-region='filepicker'], [role='dialog']").CountAsync() > 0)
+                            return new(false, "رفع Moodle الملف، لكن لم يظهر زر تأكيد اختياره؛ لم يتم حفظ التسليم.");
+                    }
+                    else
+                    {
+                        var input = page.Locator("form input[type='file']").First;
+                        if (await input.CountAsync() == 0) return new(false, "لم أجد مدير الملفات أو حقل رفع مباشر في نموذج Moodle؛ لم يتم الحفظ.");
+                        await input.SetInputFilesAsync(payload);
+                    }
                 }
 
                 var save = page.Locator("form button[name='submitbutton'], form input[name='submitbutton'], form button:has-text('Save changes'), form button:has-text('حفظ التغييرات')").First;
