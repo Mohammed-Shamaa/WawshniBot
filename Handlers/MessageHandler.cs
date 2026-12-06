@@ -31,6 +31,7 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentCoursePicker> _assignmentCoursePickers = new();
     private readonly ConcurrentDictionary<long, AssignmentCoursePicker> _examCoursePickers = new();
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
+    private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
 
     public async Task HandleAsync(
         Message message,
@@ -39,6 +40,7 @@ public sealed class MessageHandler(
         Func<string, long, CancellationToken, Task<byte[]>> downloadImage,
         Func<long, string, Guid, CancellationToken, Task> adminRequest,
         Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> coursePicker,
+        Func<long, Message, string, CancellationToken, Task> relayMessageToAdmin,
         CancellationToken cancellationToken)
     {
         if (message.From is null || message.Chat is null) return;
@@ -55,7 +57,8 @@ public sealed class MessageHandler(
         catch (Exception exception) when (exception is not OperationCanceledException)
         { logger.LogDebug("Could not update dashboard last-activity time ({ExceptionType}).", exception.GetType().Name); }
         var isAdmin = await authorization.IsAdminAsync(userId, cancellationToken);
-        if (string.IsNullOrWhiteSpace(message.Text) && imageAttachment is null && audioAttachment is null && message.Document is null)
+        if (string.IsNullOrWhiteSpace(message.Text) && imageAttachment is null && audioAttachment is null && message.Document is null
+            && message.Video is null && message.VideoNote is null && message.Animation is null)
         {
             if (!isAdmin)
             {
@@ -78,6 +81,21 @@ public sealed class MessageHandler(
 
         var messageText = message.Text?.Trim() ?? "";
         var command = messageText.Split(' ', 2)[0].Split('@', 2)[0].ToLowerInvariant();
+        if (_messageRelayFlows.TryGetValue(userId, out var relayFlow))
+        {
+            if (command == "/cancel")
+            {
+                _messageRelayFlows.TryRemove(userId, out _);
+                await SafeReply(message.Chat.Id, "تم إلغاء إرسال الرسالة للمسؤول.", reply, cancellationToken);
+                return;
+            }
+            if (relayFlow.ExpiresAt <= DateTimeOffset.UtcNow)
+            {
+                _messageRelayFlows.TryRemove(userId, out _);
+                await SafeReply(message.Chat.Id, "انتهت مهلة إرسال الرسالة. اطلب الإرسال من جديد متى ما بدك.", reply, cancellationToken);
+                return;
+            }
+        }
         if (isAdmin)
         {
             if (await HandleAdminCommandAsync(command, messageText, userId, message.Chat.Id, reply, adminRequest, cancellationToken))
@@ -122,7 +140,7 @@ public sealed class MessageHandler(
         if (command == "/help")
         {
             var help = registrationStatus == TelegramRegistrationStatus.Approved
-                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " " + VoiceHelp + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
+                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة أو صورة أو فيديو للمسؤول قل: «بدي أوصل رسالة للمهندس محمد». " + ImageAnalysisHelp + " " + VoiceHelp + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
                 : "يمكنك استخدام /my_access لمعرفة حالة طلبك. لإرسال طلب انضمام أو إعادة عرضه أرسل /start.";
             await SafeReply(message.Chat.Id, help, reply, cancellationToken);
             return;
@@ -131,12 +149,51 @@ public sealed class MessageHandler(
         {
             _flows.TryRemove(userId, out _);
             ClearAssignmentSubmissionFlow(userId);
+            _messageRelayFlows.TryRemove(userId, out _);
             var notice = registrationStatus is null
                 ? "لإنشاء طلب انضمامك إلى وشوشني، أرسل /start أولاً."
                 : registrationStatus == TelegramRegistrationStatus.Pending
                     ? "طلبك قيد مراجعة المسؤول. أرسل /my_access لمعرفة الحالة."
                     : RejectedAccessNotice;
             await SafeReply(message.Chat.Id, notice, reply, cancellationToken);
+            return;
+        }
+        if (_messageRelayFlows.TryGetValue(userId, out relayFlow))
+        {
+            if (messageText.StartsWith('/'))
+            {
+                await SafeReply(message.Chat.Id, "ابعث المحتوى الذي تريد إيصاله، أو /cancel للإلغاء.", reply, cancellationToken);
+                return;
+            }
+            if (!HasRelayableContent(message))
+            {
+                await SafeReply(message.Chat.Id, "ابعث نصاً أو صورة أو فيديو أو ملفاً لإيصاله، أو /cancel للإلغاء.", reply, cancellationToken);
+                return;
+            }
+            if (authorization.AdministratorId is not long recipientId)
+            {
+                _messageRelayFlows.TryRemove(userId, out _);
+                await SafeReply(message.Chat.Id, "تعذر تحديد مسؤول البوت حالياً. جرّب لاحقاً.", reply, cancellationToken);
+                return;
+            }
+            _messageRelayFlows.TryRemove(userId, out _);
+            try
+            {
+                var senderName = string.Join(" ", new[] { message.From.FirstName, message.From.LastName }.Where(value => !string.IsNullOrWhiteSpace(value)));
+                if (string.IsNullOrWhiteSpace(senderName)) senderName = "غير متاح";
+                var username = string.IsNullOrWhiteSpace(message.From.Username) ? "غير متاح" : "@" + message.From.Username;
+                var profileLink = string.IsNullOrWhiteSpace(message.From.Username)
+                    ? $"tg://user?id={userId}"
+                    : $"https://t.me/{message.From.Username}";
+                var details = $"📨 رسالة جديدة عبر وشوشني\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\nللرد عليه: /reply {userId} نص الرسالة";
+                await relayMessageToAdmin(recipientId, message, details, cancellationToken);
+                await SafeReply(message.Chat.Id, "وصلت رسالتك للمسؤول مع بيانات حسابك. إذا احتجت تتابع، المسؤول يقدر يرد عليك من خلال البوت 💌", reply, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogWarning("Could not relay a user message to the configured administrator ({ExceptionType}); content and identifiers omitted.", exception.GetType().Name);
+                await SafeReply(message.Chat.Id, "تعذر إيصال الرسالة حالياً. أرسل طلب الإيصال من جديد بعد قليل.", reply, cancellationToken);
+            }
             return;
         }
         if (!command.StartsWith('/') && _assignmentSubmissionFlows.TryGetValue(userId, out var submissionFlow)
@@ -198,6 +255,17 @@ public sealed class MessageHandler(
                 courses.Courses.ToDictionary(c => c.Id, c => c.Name), [], null, null, null, null, null, null, null, null, null, DateTimeOffset.UtcNow.AddMinutes(15));
             var choices = courses.Courses.Take(100).Select(c => (TruncateButtonLabel(c.Name), $"submitcourse:{submissionRequest:N}:{c.Id}")).ToArray();
             await coursePicker(message.Chat.Id, "اختر المساق الذي يحتوي الواجب الذي تريد تسليمه:", choices, cancellationToken);
+            return;
+        }
+        if (TryRecognizeAdminMessageRequest(messageText))
+        {
+            if (authorization.AdministratorId == userId)
+            {
+                await SafeReply(message.Chat.Id, "أنت مسؤول البوت 😄 ابعث الرسالة مباشرة للمحادثة المطلوبة.", reply, cancellationToken);
+                return;
+            }
+            _messageRelayFlows[userId] = new MessageRelayFlow(DateTimeOffset.UtcNow.AddMinutes(10));
+            await SafeReply(message.Chat.Id, "أكيد، بوصّلها للمهندس محمد 💌 ابعث الآن نص الرسالة أو الصورة أو الفيديو أو الملف. ما رح أرسلها قبل ما تبعتها، وتقدر تلغي بـ /cancel.", reply, cancellationToken);
             return;
         }
         if (command == "/link" || command == "/connect_moodle")
@@ -638,7 +706,7 @@ public sealed class MessageHandler(
                 await SafeReply(chatId, "لوحة إدارة وشوشني: https://wawshnibot.onrender.com/admin\nسجّل الدخول باسم المستخدم وكلمة المرور اللذين أعددتهما في إعدادات Render.", reply, cancellationToken);
                 return true;
             case "/help":
-                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
+                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> نص الرسالة — الرد على مستخدم عبر وشوشني\n\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
                 return true;
             case "/pending_users":
                 var pending = await users.GetPendingAsync(cancellationToken);
@@ -654,6 +722,23 @@ public sealed class MessageHandler(
             case "/users":
                 var counts = await users.GetCountsAsync(cancellationToken);
                 await SafeReply(chatId, $"إحصاءات المستخدمين:\nالإجمالي: {counts.Total}\nالمعتمدون: {counts.Approved}\nقيد المراجعة: {counts.Pending}\nالمرفوضون/المسحوب اعتمادهم: {counts.Rejected}", reply, cancellationToken);
+                return true;
+            case "/reply":
+                if (pieces.Length < 3 || !long.TryParse(pieces[1], out var recipientId) || recipientId <= 0)
+                { await SafeReply(chatId, "الاستخدام: /reply <telegram_user_id> نص الرسالة", reply, cancellationToken); return true; }
+                if (!await authorization.IsApprovedAsync(recipientId, cancellationToken))
+                { await SafeReply(chatId, "لم أجد مستخدماً معتمداً بهذا المعرّف للرد عليه.", reply, cancellationToken); return true; }
+                var replyText = string.Join(" ", pieces.Skip(2));
+                try
+                {
+                    await reply(recipientId, $"💌 رسالة من المهندس محمد:\n{replyText}", cancellationToken);
+                    await SafeReply(chatId, "تم إرسال ردك للمستخدم عبر وشوشني.", reply, cancellationToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    logger.LogWarning("Administrator reply delivery failed ({ExceptionType}); message content and identifiers omitted.", exception.GetType().Name);
+                    await SafeReply(chatId, "تعذر إرسال الرد للمستخدم. قد يكون حظر البوت أو لم يفتح المحادثة بعد.", reply, cancellationToken);
+                }
                 return true;
             case "/approve":
             case "/reject":
@@ -692,6 +777,37 @@ public sealed class MessageHandler(
         }
         return false;
     }
+
+    private static bool TryRecognizeAdminMessageRequest(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var normalized = text.Trim().ToLowerInvariant()
+            .Replace('أ', 'ا').Replace('إ', 'ا').Replace('آ', 'ا').Replace('ى', 'ي');
+        var hasIntent = new[] { "بدي", "اريد", "ممكن", "لو سمحت", "حابب", "حاب", "وصل", "ابعث", "ابعت", "ارسل", "احكي", "خلي", "want", "send", "please", "can you", "could you", "I'd like" }
+            .Any(normalized.Contains);
+        var hasRecipient = (normalized.Contains("صاحب") && normalized.Contains("بوت"))
+            || (normalized.Contains("مسؤول") && normalized.Contains("بوت"))
+            || (normalized.Contains("ادمن") && normalized.Contains("بوت"))
+            || normalized.Contains("للمهندس محمد") || normalized.Contains("المهندس محمد")
+            || normalized.Contains("محمد") || normalized.Contains("mohammed")
+            || normalized.Contains("للمهندس") || normalized.Contains("للمطور") || normalized.Contains("المطور تبعي")
+            || normalized.Contains("للمسؤول") || normalized.Contains("للادمن")
+            || (normalized.Contains("مدير") && normalized.Contains("بوت"))
+            || (normalized.Contains("صاحب") && normalized.Contains("وشوشني"))
+            || normalized.Contains("bot owner") || normalized.Contains("admin") || normalized.Contains("developer")
+            || normalized.Contains("to the bot owner") || normalized.Contains("to the admin")
+            || normalized.Contains("to the developer") || normalized.Contains("message the owner")
+            || normalized.Contains("message the admin");
+        var hasPayload = new[] { "رسالة", "صورة", "فيديو", "ملف", "مرفق", "كلام", "اشي", "شي", "خبر", "ملاحظة", "message", "photo", "picture", "video", "file" }
+            .Any(normalized.Contains);
+        return hasIntent && hasRecipient && hasPayload;
+    }
+
+    private static bool HasRelayableContent(Message message) =>
+        !string.IsNullOrWhiteSpace(message.Text) || !string.IsNullOrWhiteSpace(message.Caption)
+        || message.Photo is { Length: > 0 } || message.Video is not null || message.VideoNote is not null
+        || message.Animation is not null || message.Document is not null || message.Audio is not null
+        || message.Voice is not null;
 
     private string AccessStatusText(TelegramRegistrationStatus? status) => status switch
     {
@@ -1112,4 +1228,5 @@ public sealed class MessageHandler(
         MoodleAssignmentSubmissionMethod? Method, string? PendingText, string? PendingFileName, string? PendingMimeType,
         byte[]? PendingFileBytes, DateTimeOffset ExpiresAt);
     private sealed record AssignmentCoursePicker(Guid RequestId, IReadOnlyDictionary<int, string> Courses, DateTimeOffset ExpiresAt);
+    private sealed record MessageRelayFlow(DateTimeOffset ExpiresAt);
 }

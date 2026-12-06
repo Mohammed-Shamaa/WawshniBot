@@ -122,6 +122,11 @@ public sealed class TelegramBotService : IUpdateHandler
                 async (chatId, text, choices, ct) => await botClient.SendMessage(chatId, text,
                     replyMarkup: new InlineKeyboardMarkup(choices.Select(choice =>
                         new[] { InlineKeyboardButton.WithCallbackData(choice.Text, choice.CallbackData) })), cancellationToken: ct),
+                async (administratorId, sourceMessage, details, ct) =>
+                {
+                    await botClient.SendMessage(administratorId, details, cancellationToken: ct);
+                    await botClient.CopyMessage(administratorId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
+                },
                 cancellationToken);
             Interlocked.Exchange(ref _lastSuccessfulUpdateTicks, DateTimeOffset.UtcNow.Ticks);
             return;
