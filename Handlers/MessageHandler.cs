@@ -199,7 +199,7 @@ public sealed class MessageHandler(
         if (command == "/help")
         {
             var help = registrationStatus == TelegramRegistrationStatus.Approved
-                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة أو صورة أو فيديو للمسؤول قل: «بدي أوصل رسالة للمهندس محمد». " + ImageAnalysisHelp + " " + VoiceHelp + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
+                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة للمهندس محمد قل «بدي أوصل رسالة لمحمد»، ثم اختار رسالة نصية أو ملف أو فيديو أو فويس من القائمة. " + ImageAnalysisHelp + " " + VoiceHelp + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
                 : "يمكنك استخدام /my_access لمعرفة حالة طلبك. لإرسال طلب انضمام أو إعادة عرضه أرسل /start.";
             await SafeReply(message.Chat.Id, help, reply, cancellationToken);
             return;
@@ -219,14 +219,31 @@ public sealed class MessageHandler(
         }
         if (_messageRelayFlows.TryGetValue(userId, out relayFlow))
         {
+            if (relayFlow.ExpiresAt <= DateTimeOffset.UtcNow)
+            {
+                _messageRelayFlows.TryRemove(userId, out _);
+                await SafeReply(message.Chat.Id, "انتهت مهلة إرسال الرسالة. اطلب الإرسال من جديد متى ما بدك.", reply, cancellationToken);
+                return;
+            }
             if (messageText.StartsWith('/'))
             {
                 await SafeReply(message.Chat.Id, "ابعث المحتوى الذي تريد إيصاله، أو /cancel للإلغاء.", reply, cancellationToken);
                 return;
             }
-            if (!HasRelayableContent(message))
+            if (relayFlow.ContentType is null)
             {
-                await SafeReply(message.Chat.Id, "ابعث نصاً أو صورة أو فيديو أو ملفاً لإيصاله، أو /cancel للإلغاء.", reply, cancellationToken);
+                await SafeReply(message.Chat.Id, "اختار نوع الرسالة من الأزرار أولاً، أو /cancel للإلغاء.", reply, cancellationToken);
+                return;
+            }
+            if (!MatchesRelayContentType(message, relayFlow.ContentType.Value))
+            {
+                await SafeReply(message.Chat.Id, RelayContentMismatchText(relayFlow.ContentType.Value), reply, cancellationToken);
+                return;
+            }
+            if (!await authorization.IsApprovedAsync(userId, cancellationToken))
+            {
+                _messageRelayFlows.TryRemove(userId, out _);
+                await SafeReply(message.Chat.Id, "حسابك لم يعد معتمداً، لذلك لم أرسل الرسالة.", reply, cancellationToken);
                 return;
             }
             if (authorization.AdministratorId is not long recipientId)
@@ -244,7 +261,7 @@ public sealed class MessageHandler(
                 var profileLink = string.IsNullOrWhiteSpace(message.From.Username)
                     ? $"tg://user?id={userId}"
                     : $"https://t.me/{message.From.Username}";
-                var details = $"📨 رسالة جديدة عبر وشوشني\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\nللرد عليه: /reply {userId} نص الرسالة";
+                var details = $"📨 رسالة جديدة عبر وشوشني\n📦 النوع: {RelayContentTypeArabic(relayFlow.ContentType.Value)}\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\nللرد عليه: /reply {userId} نص الرسالة";
                 await relayMessageToAdmin(recipientId, message, details, cancellationToken);
                 var recipient = new RelayedMessageRecipient(recipientId, userId, DateTimeOffset.UtcNow.AddDays(7));
                 _lastRelayedRecipients[recipientId] = recipient;
@@ -325,8 +342,16 @@ public sealed class MessageHandler(
                 await SafeReply(message.Chat.Id, "أنت مسؤول البوت 😄 ابعث الرسالة مباشرة للمحادثة المطلوبة.", reply, cancellationToken);
                 return;
             }
-            _messageRelayFlows[userId] = new MessageRelayFlow(DateTimeOffset.UtcNow.AddMinutes(10));
-            await SafeReply(message.Chat.Id, "أكيد، بوصّلها للمهندس محمد 💌 ابعث الآن نص الرسالة أو الصورة أو الفيديو أو الملف. ما رح أرسلها قبل ما تبعتها، وتقدر تلغي بـ /cancel.", reply, cancellationToken);
+            var relayRequest = Guid.NewGuid();
+            _messageRelayFlows[userId] = new MessageRelayFlow(relayRequest, null, DateTimeOffset.UtcNow.AddMinutes(10));
+            var choices = new (string Text, string CallbackData)[]
+            {
+                ("📝 رسالة نصية", $"relaytype:{relayRequest:N}:text"),
+                ("📎 ملف", $"relaytype:{relayRequest:N}:file"),
+                ("🎬 فيديو", $"relaytype:{relayRequest:N}:video"),
+                ("🎙️ فويس", $"relaytype:{relayRequest:N}:voice")
+            };
+            await coursePicker(message.Chat.Id, "أكيد، بوصّلها للمهندس محمد 💌 شو حابب تبعت؟ اختار النوع، وبعدها أرسل المحتوى. /cancel للإلغاء.", choices, cancellationToken);
             return;
         }
         if (command == "/link" || command == "/connect_moodle")
@@ -708,6 +733,11 @@ public sealed class MessageHandler(
                 await HandleAssignmentSubmissionCallbackAsync(callback, reply, answer, edit, coursePicker, cancellationToken, () => answered = true);
                 return;
             }
+            if (callback.Data.StartsWith("relaytype:", StringComparison.Ordinal))
+            {
+                await HandleRelayTypeCallbackAsync(callback, answer, edit, cancellationToken, () => answered = true);
+                return;
+            }
             if (!await authorization.IsAdminAsync(callback.From.Id, cancellationToken))
             {
                 await answer(callback.Id, "هذا الإجراء مخصص لمسؤول البوت.", cancellationToken);
@@ -750,6 +780,44 @@ public sealed class MessageHandler(
                 { logger.LogDebug("Could not acknowledge registration callback ({ExceptionType}).", answerException.GetType().Name); }
             }
         }
+    }
+
+    private async Task HandleRelayTypeCallbackAsync(CallbackQuery callback,
+        Func<string, string, CancellationToken, Task> answer,
+        Func<long, int, string, CancellationToken, Task> edit,
+        CancellationToken cancellationToken, Action markAnswered)
+    {
+        if (callback.Message!.Chat.Type != ChatType.Private || callback.Message.Chat.Id != callback.From!.Id)
+        { await answer(callback.Id, "اختيار نوع الرسالة متاح في محادثتك الخاصة مع وشوشني.", cancellationToken); markAnswered(); return; }
+        if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
+        { await answer(callback.Id, "حسابك غير معتمد لاستخدام وشوشني.", cancellationToken); markAnswered(); return; }
+
+        var parts = callback.Data!.Split(':');
+        if (parts.Length != 3 || !Guid.TryParseExact(parts[1], "N", out var requestId)
+            || !Enum.TryParse<MessageRelayContentType>(parts[2], true, out var contentType)
+            || !Enum.IsDefined(typeof(MessageRelayContentType), contentType))
+        {
+            await answer(callback.Id, "اختيار غير صالح. اطلب إيصال الرسالة من جديد.", cancellationToken); markAnswered(); return;
+        }
+        if (!_messageRelayFlows.TryGetValue(callback.From.Id, out var flow) || flow.RequestId != requestId)
+        {
+            await answer(callback.Id, "انتهت صلاحية الاختيار. اطلب إيصال الرسالة من جديد.", cancellationToken); markAnswered();
+            await edit(callback.Message.Chat.Id, callback.Message.MessageId, "انتهت صلاحية هذه القائمة. اطلب إيصال رسالة من جديد.", cancellationToken);
+            return;
+        }
+        if (flow.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            _messageRelayFlows.TryRemove(callback.From.Id, out _);
+            await answer(callback.Id, "انتهت مهلة الإرسال.", cancellationToken); markAnswered();
+            await edit(callback.Message.Chat.Id, callback.Message.MessageId, "انتهت مهلة الإرسال. اطلب إيصال رسالة من جديد.", cancellationToken);
+            return;
+        }
+
+        var updated = flow with { ContentType = contentType, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) };
+        _messageRelayFlows[callback.From.Id] = updated;
+        await answer(callback.Id, $"تم اختيار {RelayContentTypeArabic(contentType)}.", cancellationToken); markAnswered();
+        await edit(callback.Message.Chat.Id, callback.Message.MessageId,
+            $"تم اختيار: {RelayContentTypeArabic(contentType)} ✅\n{RelayContentPrompt(contentType)}\n\nللإلغاء أرسل /cancel.", cancellationToken);
     }
 
     private async Task<bool> HandleAdminCommandAsync(string command, string messageText, long adminId, long chatId,
@@ -925,6 +993,36 @@ public sealed class MessageHandler(
         || message.Photo is { Length: > 0 } || message.Video is not null || message.VideoNote is not null
         || message.Animation is not null || message.Document is not null || message.Audio is not null
         || message.Voice is not null;
+
+    private static bool MatchesRelayContentType(Message message, MessageRelayContentType contentType) => contentType switch
+    {
+        MessageRelayContentType.Text => !string.IsNullOrWhiteSpace(message.Text),
+        MessageRelayContentType.File => message.Document is not null || message.Audio is not null,
+        MessageRelayContentType.Video => message.Video is not null,
+        MessageRelayContentType.Voice => message.Voice is not null,
+        _ => false
+    };
+
+    private static string RelayContentTypeArabic(MessageRelayContentType contentType) => contentType switch
+    {
+        MessageRelayContentType.Text => "رسالة نصية",
+        MessageRelayContentType.File => "ملف",
+        MessageRelayContentType.Video => "فيديو",
+        MessageRelayContentType.Voice => "فويس",
+        _ => "محتوى"
+    };
+
+    private static string RelayContentPrompt(MessageRelayContentType contentType) => contentType switch
+    {
+        MessageRelayContentType.Text => "اكتب الرسالة النصية التي تريد إيصالها.",
+        MessageRelayContentType.File => "أرسل الملف كـ Document أو كملف صوتي.",
+        MessageRelayContentType.Video => "أرسل الفيديو كفيديو من Telegram.",
+        MessageRelayContentType.Voice => "أرسل تسجيلاً صوتياً (Voice) من Telegram.",
+        _ => "أرسل المحتوى الذي تريد إيصاله."
+    };
+
+    private static string RelayContentMismatchText(MessageRelayContentType contentType) =>
+        $"النوع المختار هو {RelayContentTypeArabic(contentType)}. {RelayContentPrompt(contentType)} أو أرسل /cancel للإلغاء.";
 
     private string AccessStatusText(TelegramRegistrationStatus? status) => status switch
     {
@@ -1345,7 +1443,8 @@ public sealed class MessageHandler(
         MoodleAssignmentSubmissionMethod? Method, string? PendingText, string? PendingFileName, string? PendingMimeType,
         byte[]? PendingFileBytes, DateTimeOffset ExpiresAt);
     private sealed record AssignmentCoursePicker(Guid RequestId, IReadOnlyDictionary<int, string> Courses, DateTimeOffset ExpiresAt);
-    private sealed record MessageRelayFlow(DateTimeOffset ExpiresAt);
+    private enum MessageRelayContentType { Text, File, Video, Voice }
+    private sealed record MessageRelayFlow(Guid RequestId, MessageRelayContentType? ContentType, DateTimeOffset ExpiresAt);
     private sealed record RelayedMessageRecipient(long AdministratorId, long TelegramUserId, DateTimeOffset ExpiresAt);
     private sealed record AdminReplyFlow(RelayedMessageRecipient Recipient, DateTimeOffset ExpiresAt);
 }
