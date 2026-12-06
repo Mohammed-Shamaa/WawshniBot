@@ -124,8 +124,15 @@ public sealed class TelegramBotService : IUpdateHandler
                         new[] { InlineKeyboardButton.WithCallbackData(choice.Text, choice.CallbackData) })), cancellationToken: ct),
                 async (administratorId, sourceMessage, details, ct) =>
                 {
-                    await botClient.SendMessage(administratorId, details, cancellationToken: ct);
-                    await botClient.CopyMessage(administratorId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
+                    var notice = await botClient.SendMessage(administratorId, details, cancellationToken: ct);
+                    _handler.TrackRelayedMessage(administratorId, sourceMessage.From!.Id, notice.MessageId);
+                    var copied = await botClient.CopyMessage(administratorId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
+                    _handler.TrackRelayedMessage(administratorId, sourceMessage.From.Id, copied.Id);
+                },
+                async (userId, sourceMessage, ct) =>
+                {
+                    await botClient.SendMessage(userId, "💌 رد من المهندس محمد:", cancellationToken: ct);
+                    await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
                 },
                 cancellationToken);
             Interlocked.Exchange(ref _lastSuccessfulUpdateTicks, DateTimeOffset.UtcNow.Ticks);

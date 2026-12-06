@@ -32,6 +32,20 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentCoursePicker> _examCoursePickers = new();
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
+    private readonly ConcurrentDictionary<int, RelayedMessageRecipient> _relayedMessages = new();
+    private readonly ConcurrentDictionary<long, AdminReplyFlow> _adminReplyFlows = new();
+    private readonly ConcurrentDictionary<long, RelayedMessageRecipient> _lastRelayedRecipients = new();
+
+    public void TrackRelayedMessage(long administratorId, long senderId, int administratorMessageId)
+    {
+        var recipient = new RelayedMessageRecipient(administratorId, senderId, DateTimeOffset.UtcNow.AddDays(7));
+        _relayedMessages[administratorMessageId] = recipient;
+        _lastRelayedRecipients[administratorId] = recipient;
+        if (_relayedMessages.Count <= 1000) return;
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (messageId, tracked) in _relayedMessages)
+            if (tracked.ExpiresAt <= now) _relayedMessages.TryRemove(messageId, out _);
+    }
 
     public async Task HandleAsync(
         Message message,
@@ -41,6 +55,7 @@ public sealed class MessageHandler(
         Func<long, string, Guid, CancellationToken, Task> adminRequest,
         Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> coursePicker,
         Func<long, Message, string, CancellationToken, Task> relayMessageToAdmin,
+        Func<long, Message, CancellationToken, Task> relayMessageToUser,
         CancellationToken cancellationToken)
     {
         if (message.From is null || message.Chat is null) return;
@@ -81,6 +96,50 @@ public sealed class MessageHandler(
 
         var messageText = message.Text?.Trim() ?? "";
         var command = messageText.Split(' ', 2)[0].Split('@', 2)[0].ToLowerInvariant();
+        if (isAdmin)
+        {
+            if (message.ReplyToMessage is { } replied && TryGetRelayedRecipient(userId, replied.MessageId, out var replyRecipient))
+            {
+                await DeliverAdminReplyAsync(userId, replyRecipient, message, relayMessageToUser, reply, cancellationToken);
+                return;
+            }
+            if (_adminReplyFlows.TryGetValue(userId, out var adminReplyFlow))
+            {
+                if (command == "/cancel")
+                {
+                    _adminReplyFlows.TryRemove(userId, out _);
+                    await SafeReply(message.Chat.Id, "تم إلغاء الرد.", reply, cancellationToken);
+                    return;
+                }
+                if (adminReplyFlow.ExpiresAt <= DateTimeOffset.UtcNow)
+                {
+                    _adminReplyFlows.TryRemove(userId, out _);
+                    await SafeReply(message.Chat.Id, "انتهت مهلة الرد. استخدم Reply على رسالة المرسل أو اطلب الرد من جديد.", reply, cancellationToken);
+                    return;
+                }
+                if (!HasRelayableContent(message))
+                {
+                    await SafeReply(message.Chat.Id, "اكتب أو أرسل محتوى الرد، أو /cancel للإلغاء.", reply, cancellationToken);
+                    return;
+                }
+                _adminReplyFlows.TryRemove(userId, out _);
+                await DeliverAdminReplyAsync(userId, adminReplyFlow.Recipient, message, relayMessageToUser, reply, cancellationToken);
+                return;
+            }
+            if (IsAdminReplyRequest(messageText))
+            {
+                if (_lastRelayedRecipients.TryGetValue(userId, out var latest) && latest.ExpiresAt > DateTimeOffset.UtcNow)
+                {
+                    _adminReplyFlows[userId] = new AdminReplyFlow(latest, DateTimeOffset.UtcNow.AddMinutes(10));
+                    await SafeReply(message.Chat.Id, "أكيد، اكتب أو أرسل الآن الرد الذي أوصّله لصاحب آخر رسالة وصلتك. /cancel للإلغاء.", reply, cancellationToken);
+                }
+                else
+                {
+                    await SafeReply(message.Chat.Id, "ما عندي رسالة حديثة أحدد صاحبها. اضغط Reply مباشرة على رسالة المرسل التي وصلتك، أو استخدم /reply <telegram_user_id> نص الرسالة.", reply, cancellationToken);
+                }
+                return;
+            }
+        }
         if (_messageRelayFlows.TryGetValue(userId, out var relayFlow))
         {
             if (command == "/cancel")
@@ -187,6 +246,8 @@ public sealed class MessageHandler(
                     : $"https://t.me/{message.From.Username}";
                 var details = $"📨 رسالة جديدة عبر وشوشني\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\nللرد عليه: /reply {userId} نص الرسالة";
                 await relayMessageToAdmin(recipientId, message, details, cancellationToken);
+                var recipient = new RelayedMessageRecipient(recipientId, userId, DateTimeOffset.UtcNow.AddDays(7));
+                _lastRelayedRecipients[recipientId] = recipient;
                 await SafeReply(message.Chat.Id, "وصلت رسالتك للمسؤول مع بيانات حسابك. إذا احتجت تتابع، المسؤول يقدر يرد عليك من خلال البوت 💌", reply, cancellationToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
@@ -706,7 +767,7 @@ public sealed class MessageHandler(
                 await SafeReply(chatId, "لوحة إدارة وشوشني: https://wawshnibot.onrender.com/admin\nسجّل الدخول باسم المستخدم وكلمة المرور اللذين أعددتهما في إعدادات Render.", reply, cancellationToken);
                 return true;
             case "/help":
-                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> نص الرسالة — الرد على مستخدم عبر وشوشني\n\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
+                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> نص الرسالة — الرد على مستخدم عبر وشوشني\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
                 return true;
             case "/pending_users":
                 var pending = await users.GetPendingAsync(cancellationToken);
@@ -801,6 +862,54 @@ public sealed class MessageHandler(
         var hasPayload = new[] { "رسالة", "صورة", "فيديو", "ملف", "مرفق", "كلام", "اشي", "شي", "خبر", "ملاحظة", "message", "photo", "picture", "video", "file" }
             .Any(normalized.Contains);
         return hasIntent && hasRecipient && hasPayload;
+    }
+
+    private static bool IsAdminReplyRequest(string text)
+    {
+        var normalized = text.Trim().ToLowerInvariant()
+            .Replace('أ', 'ا').Replace('إ', 'ا').Replace('آ', 'ا').Replace('ى', 'ي');
+        return normalized.Contains("بدي ارد") || normalized.Contains("اريد ارد") || normalized.Contains("بدي رد")
+            || normalized.Contains("بدي اجاوب") || normalized.Contains("اريد اجاوب")
+            || normalized.Contains("ارد على الرسالة") || normalized.Contains("ارد ع الرسالة")
+            || normalized.Contains("رد على اخر رسالة") || normalized.Contains("رد ع اخر رسالة")
+            || normalized.Contains("reply to the message") || normalized.Contains("reply to last message");
+    }
+
+    private bool TryGetRelayedRecipient(long administratorId, int administratorMessageId, out RelayedMessageRecipient recipient)
+    {
+        if (_relayedMessages.TryGetValue(administratorMessageId, out recipient!)
+            && recipient.AdministratorId == administratorId && recipient.ExpiresAt > DateTimeOffset.UtcNow)
+            return true;
+        recipient = default!;
+        return false;
+    }
+
+    private async Task DeliverAdminReplyAsync(long administratorId, RelayedMessageRecipient recipient, Message message,
+        Func<long, Message, CancellationToken, Task> relayMessageToUser,
+        Func<long, string, CancellationToken, Task> reply,
+        CancellationToken cancellationToken)
+    {
+        if (recipient.AdministratorId != administratorId || recipient.ExpiresAt <= DateTimeOffset.UtcNow
+            || !await authorization.IsApprovedAsync(recipient.TelegramUserId, cancellationToken))
+        {
+            await SafeReply(message.Chat!.Id, "تعذر الرد: لم يعد حساب المرسل معتمداً أو انتهت صلاحية رابط الرد.", reply, cancellationToken);
+            return;
+        }
+        if (!HasRelayableContent(message))
+        {
+            await SafeReply(message.Chat!.Id, "أرسل نصاً أو صورة أو فيديو أو ملفاً كرد، أو اكتب /cancel لإلغاء الرد.", reply, cancellationToken);
+            return;
+        }
+        try
+        {
+            await relayMessageToUser(recipient.TelegramUserId, message, cancellationToken);
+            await SafeReply(message.Chat!.Id, "وصل ردك للمستخدم عبر وشوشني 💌", reply, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning("Administrator reply forwarding failed ({ExceptionType}); message content and identifiers omitted.", exception.GetType().Name);
+            await SafeReply(message.Chat!.Id, "تعذر إيصال الرد للمستخدم. تأكد أن المستخدم لم يحظر البوت وحاول مرة أخرى.", reply, cancellationToken);
+        }
     }
 
     private static bool HasRelayableContent(Message message) =>
@@ -1229,4 +1338,6 @@ public sealed class MessageHandler(
         byte[]? PendingFileBytes, DateTimeOffset ExpiresAt);
     private sealed record AssignmentCoursePicker(Guid RequestId, IReadOnlyDictionary<int, string> Courses, DateTimeOffset ExpiresAt);
     private sealed record MessageRelayFlow(DateTimeOffset ExpiresAt);
+    private sealed record RelayedMessageRecipient(long AdministratorId, long TelegramUserId, DateTimeOffset ExpiresAt);
+    private sealed record AdminReplyFlow(RelayedMessageRecipient Recipient, DateTimeOffset ExpiresAt);
 }
