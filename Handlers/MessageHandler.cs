@@ -767,7 +767,7 @@ public sealed class MessageHandler(
                 await SafeReply(chatId, "لوحة إدارة وشوشني: https://wawshnibot.onrender.com/admin\nسجّل الدخول باسم المستخدم وكلمة المرور اللذين أعددتهما في إعدادات Render.", reply, cancellationToken);
                 return true;
             case "/help":
-                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> نص الرسالة — الرد على مستخدم عبر وشوشني\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
+                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> — ثم أرسل الرد، أو أضف نص الرد بعد المعرّف\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
                 return true;
             case "/pending_users":
                 var pending = await users.GetPendingAsync(cancellationToken);
@@ -785,10 +785,18 @@ public sealed class MessageHandler(
                 await SafeReply(chatId, $"إحصاءات المستخدمين:\nالإجمالي: {counts.Total}\nالمعتمدون: {counts.Approved}\nقيد المراجعة: {counts.Pending}\nالمرفوضون/المسحوب اعتمادهم: {counts.Rejected}", reply, cancellationToken);
                 return true;
             case "/reply":
-                if (pieces.Length < 3 || !long.TryParse(pieces[1], out var recipientId) || recipientId <= 0)
-                { await SafeReply(chatId, "الاستخدام: /reply <telegram_user_id> نص الرسالة", reply, cancellationToken); return true; }
+                var recipientIdText = pieces.Length > 1 ? pieces[1].Trim('<', '>') : "";
+                if (pieces.Length < 2 || !long.TryParse(recipientIdText, out var recipientId) || recipientId <= 0)
+                { await SafeReply(chatId, "الاستخدام: /reply <telegram_user_id> ثم أرسل الرد، أو /reply <telegram_user_id> نص الرسالة", reply, cancellationToken); return true; }
                 if (!await authorization.IsApprovedAsync(recipientId, cancellationToken))
                 { await SafeReply(chatId, "لم أجد مستخدماً معتمداً بهذا المعرّف للرد عليه.", reply, cancellationToken); return true; }
+                if (pieces.Length == 2)
+                {
+                    var recipient = new RelayedMessageRecipient(adminId, recipientId, DateTimeOffset.UtcNow.AddDays(7));
+                    _adminReplyFlows[adminId] = new AdminReplyFlow(recipient, DateTimeOffset.UtcNow.AddMinutes(10));
+                    await SafeReply(chatId, "تمام، اكتب أو أرسل الآن الرد الذي تريد إيصاله له. /cancel للإلغاء.", reply, cancellationToken);
+                    return true;
+                }
                 var replyText = string.Join(" ", pieces.Skip(2));
                 try
                 {
