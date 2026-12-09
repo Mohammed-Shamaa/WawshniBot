@@ -554,7 +554,7 @@ public sealed class MoodleBrowserService(
     }
 
     public async Task<(string[] Files, string? Message)> ManageSubmissionFilesAsync(long userId, MoodleAssignment assignment,
-        string? file, bool delete, Func<Stream, string, CancellationToken, Task>? send, CancellationToken cancellationToken)
+        string? file, bool delete, Func<Stream, string, CancellationToken, Task>? send, CancellationToken cancellationToken, bool removeSubmission = false)
     {
         var gate = _userLocks.GetOrAdd(userId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
@@ -589,6 +589,31 @@ public sealed class MoodleBrowserService(
                 var match = labels.Filter(new() { HasTextRegex = new(@"^\s*" + System.Text.RegularExpressions.Regex.Escape(file) + @"\s*$") });
                 if (await match.CountAsync() != 1)
                     return ([], "الملف لم يعد موجوداً أو اسمه مكرر. افتح القائمة من جديد.");
+                if (delete && removeSubmission)
+                {
+                    var form = manager.Locator("xpath=ancestor::form[1]");
+                    if (await labels.CountAsync() != 1 || await manager.Locator(".fp-folder").CountAsync() > 0
+                        || await form.Locator("[name^='assignsubmission_onlinetext'], [name^='onlinetext']").CountAsync() > 0)
+                        return ([], "تغيّر محتوى التسليم. افتح قائمة الملفات من جديد.");
+
+                    await page.GotoAsync(assignment.Url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 25_000 });
+                    var remove = SubmissionActionButton(page, "removesubmissionconfirm");
+                    if (await remove.CountAsync() != 1)
+                        return ([], "Moodle لا يتيح إزالة هذا التسليم حالياً.");
+                    await remove.ClickAsync();
+                    var confirmRemoval = SubmissionActionButton(page, "removesubmission");
+                    if (!IsSafeAssignmentUrl(page.Url) || await confirmRemoval.CountAsync() != 1)
+                        return ([], "تعذر فتح تأكيد إزالة التسليم في Moodle.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await confirmRemoval.ClickAsync();
+                    InvalidateReadCache(userId);
+                    var verified = await ReadAssignmentDetailAsync(page,
+                        new AssignmentLink { Href = assignment.Url, Title = assignment.Title }, assignment.Course, cancellationToken);
+                    logger.LogInformation("Moodle whole submission removal verification status: {Status}.", verified?.Status);
+                    return verified?.Status == MoodleAssignmentStatus.NotSubmitted
+                        ? ([], "تمت إزالة التسليم والملف من Moodle.")
+                        : ([], "تعذر التحقق من إزالة التسليم. راجع حالة الواجب في Moodle.");
+                }
                 await match.ClickAsync();
                 if (!delete)
                 {
@@ -617,6 +642,7 @@ public sealed class MoodleBrowserService(
                 var links = await status.Locator("a").AllTextContentsAsync();
                 if (await status.IsVisibleAsync() && !await save.IsVisibleAsync() && !links.Any(name => name.Trim() == file))
                     return ([], $"تم حذف «{file}» وحفظ التغييرات في Moodle.");
+                logger.LogWarning("Moodle did not verify file deletion after saving the edited submission. Editor visible: {EditorVisible}.", await save.IsVisibleAsync());
                 return ([], "تعذر التحقق من حفظ الحذف. افحص حالة التسليم في Moodle.");
             }, cancellationToken);
         }
@@ -627,6 +653,12 @@ public sealed class MoodleBrowserService(
         }
         finally { gate.Release(); }
     }
+
+    private static ILocator SubmissionActionButton(IPage page, string action) => page.Locator(
+        $"a[href*='/mod/assign/view.php'][href$='action={action}']:visible, " +
+        $"a[href*='/mod/assign/view.php'][href*='action={action}&']:visible, " +
+        $"form:has(input[name='action'][value='{action}']) button[type='submit']:visible, " +
+        $"form:has(input[name='action'][value='{action}']) input[type='submit']:visible");
 
     private static bool IsSafeAssignmentUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri)
         && uri.Scheme == Uri.UriSchemeHttps && uri.AbsolutePath.Equals("/mod/assign/view.php", StringComparison.OrdinalIgnoreCase)

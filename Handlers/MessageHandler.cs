@@ -1388,6 +1388,7 @@ public sealed class MessageHandler(
             var chatId = callback.Message.Chat.Id;
             var file = names[fileIndex];
             var action = parts[0];
+            var removeSubmission = names.Length == 1 && flow.Info?.AllowsOnlineText == false;
             if (action == "submitfile")
             {
                 await answer(callback.Id, "", cancellationToken); markAnswered();
@@ -1401,8 +1402,12 @@ public sealed class MessageHandler(
                 var confirmation = flow with { DeleteFileIndex = fileIndex, RequestId = Guid.NewGuid() };
                 if (!_assignmentSubmissionFlows.TryUpdate(callback.From.Id, confirmation, flow)) return;
                 await answer(callback.Id, "", cancellationToken); markAnswered();
-                await picker(chatId, $"تحذف «{file}» من تسليمك في Moodle وتحفظ التغيير؟",
-                    [("تأكيد الحذف", $"submitdeleteyes:{confirmation.RequestId:N}:{fileIndex}"), ("رجوع للملفات", $"submitedit:{confirmation.RequestId:N}")], cancellationToken);
+                var prompt = removeSubmission
+                    ? $"«{file}» هو الملف الوحيد. هل تؤكد إزالة تسليم هذا الواجب من Moodle؟"
+                    : $"تحذف «{file}» من تسليمك في Moodle وتحفظ التغيير؟";
+                await picker(chatId, prompt,
+                    [(removeSubmission ? "تأكيد إزالة التسليم" : "تأكيد الحذف", $"submitdeleteyes:{confirmation.RequestId:N}:{fileIndex}"),
+                     ("رجوع للملفات", $"submitedit:{confirmation.RequestId:N}")], cancellationToken);
                 return;
             }
             var delete = action == "submitdeleteyes";
@@ -1417,7 +1422,7 @@ public sealed class MessageHandler(
                 {
                     if (await authorization.IsApprovedAsync(callback.From.Id, ct))
                         await sendDocument(chatId, stream, name, ct);
-                }, cancellationToken);
+                }, cancellationToken, removeSubmission: delete && removeSubmission);
             if (result.Message is not null && await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
                 await picker(chatId, result.Message, [("رجوع للملفات", $"submitedit:{requestId:N}")], cancellationToken);
             return;
