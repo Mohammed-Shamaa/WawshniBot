@@ -42,7 +42,7 @@ public sealed class MoodleAssignmentUploadTests
               window.staged = [];
               function stage(files) {
                 for (const file of files) {
-                  window.staged.push([file.name, file.type, file.size]);
+                  window.staged.push(file);
                   const label = document.createElement('span');
                   label.className = 'fp-filename';
                   label.textContent = file.name;
@@ -70,12 +70,23 @@ public sealed class MoodleAssignmentUploadTests
             }
             """, new { supportsDrop, uploadAlreadyOpen });
 
-        var error = await MoodleBrowserService.UploadAssignmentFilesAsync(page,
-            [new("project.zip", null, [80, 75, 3, 4]), new("report.pdf", "application/pdf", [37, 80, 68, 70])],
+        var zip = new byte[8 * 1024 * 1024 + 512 * 1024];
+        zip[0] = 80;
+        zip[^1] = 75;
+        using var uploadFiles = new MoodleBrowserService.AssignmentUploadFiles();
+        var paths = await uploadFiles.WriteAsync(
+            [new("project.zip", null, zip), new("report.pdf", "application/pdf", [37, 80, 68, 70])],
             CancellationToken.None);
+        var error = await MoodleBrowserService.UploadAssignmentFilesAsync(page, paths, CancellationToken.None);
 
         Assert.Null(error);
-        Assert.Equal("""[["project.zip","application/zip",4],["report.pdf","application/pdf",4]]""",
-            await page.EvaluateAsync<string>("JSON.stringify(window.staged)"));
+        Assert.Equal("""[["project.zip",8912896,80,75],["report.pdf",4,37,70]]""",
+            await page.EvaluateAsync<string>("""
+                async () => JSON.stringify(await Promise.all(window.staged.map(async file => {
+                  const first = new Uint8Array(await file.slice(0, 1).arrayBuffer())[0];
+                  const last = new Uint8Array(await file.slice(-1).arrayBuffer())[0];
+                  return [file.name, file.size, first, last];
+                })))
+                """));
     }
 }

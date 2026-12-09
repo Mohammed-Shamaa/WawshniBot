@@ -483,6 +483,7 @@ public sealed class MoodleBrowserService(
                 if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase)) return new(false, "انتهت جلسة Moodle؛ أرسل /link لإعادة الربط.");
                 if (response?.Status is >= 400) return new(false, "تعذر فتح صفحة الواجب في Moodle.");
                 await OpenAssignmentSubmissionFormAsync(page);
+                using var uploadFiles = method == MoodleAssignmentSubmissionMethod.File ? new AssignmentUploadFiles() : null;
                 if (method == MoodleAssignmentSubmissionMethod.OnlineText)
                 {
                     if (string.IsNullOrWhiteSpace(text)) return new(false, "النص فارغ.");
@@ -504,7 +505,8 @@ public sealed class MoodleBrowserService(
                 {
                     if (files.Count == 0 || files.Any(file => file.Contents.Length == 0 || string.IsNullOrWhiteSpace(file.FileName)))
                         return new(false, "لم يتم استلام ملفات صالحة.");
-                    var error = await UploadAssignmentFilesAsync(page, files, cancellationToken);
+                    var paths = await uploadFiles!.WriteAsync(files, cancellationToken);
+                    var error = await UploadAssignmentFilesAsync(page, paths, cancellationToken);
                     if (error is not null) return new(false, error);
                 }
 
@@ -559,17 +561,36 @@ public sealed class MoodleBrowserService(
     private const string SubmissionSaveButton =
         "button[name='submitbutton'], input[name='submitbutton'], button:has-text('Save changes'), button:has-text('حفظ التغييرات')";
 
-    internal static async Task<string?> UploadAssignmentFilesAsync(IPage page, IReadOnlyList<MoodleAssignmentFile> files,
+    internal sealed class AssignmentUploadFiles : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("wawshni-assignment-");
+        private readonly List<string> paths = [];
+
+        internal async Task<IReadOnlyList<string>> WriteAsync(IReadOnlyList<MoodleAssignmentFile> files, CancellationToken cancellationToken)
+        {
+            foreach (var file in files)
+            {
+                var name = Path.GetFileName(file.FileName);
+                if (string.IsNullOrWhiteSpace(name) || name is "." or "..")
+                    throw new InvalidDataException("Invalid Moodle attachment filename.");
+                var path = Path.Combine(directory.FullName, name);
+                await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+                paths.Add(path);
+                await stream.WriteAsync(file.Contents.AsMemory(), cancellationToken);
+            }
+            return paths;
+        }
+
+        public void Dispose()
+        {
+            foreach (var path in paths) File.Delete(path);
+            directory.Delete();
+        }
+    }
+
+    internal static async Task<string?> UploadAssignmentFilesAsync(IPage page, IReadOnlyList<string> paths,
         CancellationToken cancellationToken)
     {
-        var payloads = files.Select(file => new FilePayload
-        {
-            Name = Path.GetFileName(file.FileName),
-            MimeType = file.MimeType ?? (Path.GetExtension(file.FileName).Equals(".zip", StringComparison.OrdinalIgnoreCase)
-                ? "application/zip" : "application/octet-stream"),
-            Buffer = file.Contents
-        }).ToArray();
-
         var form = page.Locator("form:visible").Filter(new() { Has = page.Locator(SubmissionSaveButton) })
             .Filter(new() { Has = page.Locator(".filemanager, .filemanager-container, input[type='file']") }).First;
         var manager = form.Locator(".filemanager:visible, .filemanager-container:visible").First;
@@ -577,16 +598,17 @@ public sealed class MoodleBrowserService(
         {
             var input = form.Locator("input[type='file']").First;
             if (await input.CountAsync() == 0) return "لم يظهر حقل رفع الملفات في نموذج Moodle.";
-            if (payloads.Length > 1 && await input.GetAttributeAsync("multiple") is null)
+            if (paths.Count > 1 && await input.GetAttributeAsync("multiple") is null)
                 return "حقل الرفع المباشر في Moodle يسمح بملف واحد.";
-            await input.SetInputFilesAsync(payloads);
+            await input.SetInputFilesAsync(paths);
             return null;
         }
 
-        foreach (var payload in payloads)
+        var names = paths.Select(path => Path.GetFileName(path)).ToArray();
+        foreach (var name in names)
         {
-            if (await HasDraftFileAsync(manager, payload.Name))
-                return $"يوجد ملف باسم «{payload.Name}» في مسودة Moodle. راجع المسودة أو غيّر الاسم قبل التسليم.";
+            if (await HasDraftFileAsync(manager, name))
+                return $"يوجد ملف باسم «{name}» في مسودة Moodle. راجع المسودة أو غيّر الاسم قبل التسليم.";
         }
 
         var innerContainer = manager.Locator(".filemanager-container:visible").First;
@@ -594,9 +616,9 @@ public sealed class MoodleBrowserService(
         if (await page.Locator("body.dndsupported").CountAsync() > 0
             && await manager.Locator(".dndupload-target").CountAsync() > 0)
         {
-            // Moodle's own drop handler stages the whole batch in the assignment draft.
-            await dropTarget.DropAsync(new() { Files = payloads });
-            return await WaitForDraftFilesAsync(page, manager, payloads, cancellationToken);
+            // Load local paths so the browser can stream file data without serializing bytes through Playwright.
+            await DropAssignmentFilesAsync(page, dropTarget, paths);
+            return await WaitForDraftFilesAsync(page, manager, names, cancellationToken);
         }
 
         var addFile = manager.Locator(".fp-btn-add:visible, [data-action='add-file']:visible, [data-action='addfile']:visible").First;
@@ -607,7 +629,7 @@ public sealed class MoodleBrowserService(
             {
                 HasTextRegex = new(@"upload\s+(?:a\s+)?file|(?:[اإأ]?رفع|تحميل|إيداع)\s+ملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
             })).First;
-        foreach (var payload in payloads)
+        foreach (var path in paths)
         {
             cancellationToken.ThrowIfCancellationRequested();
             await addFile.ClickAsync();
@@ -618,13 +640,45 @@ public sealed class MoodleBrowserService(
                 if (!await repository.IsVisibleAsync()) return "تعذر فتح مستودع رفع الملفات في Moodle؛ لم يُحفظ التسليم.";
                 await repository.ClickAsync();
             }
-            await uploadInput.SetInputFilesAsync(payload, new() { Timeout = 20_000 });
+            await uploadInput.SetInputFilesAsync(path, new() { Timeout = 20_000 });
             await picker.Locator(".fp-upload-btn:visible").First.ClickAsync();
             var select = page.Locator(".moodle-dialogue:visible .fp-select-confirm:visible").First;
-            var error = await WaitForDraftFilesAsync(page, manager, [payload], cancellationToken, select);
+            var error = await WaitForDraftFilesAsync(page, manager, [Path.GetFileName(path)], cancellationToken, select);
             if (error is not null) return error;
         }
         return null;
+    }
+
+    private static async Task DropAssignmentFilesAsync(IPage page, ILocator target, IReadOnlyList<string> paths)
+    {
+        const string inputId = "wawshni-assignment-drop-input";
+        await page.EvaluateAsync("""
+            id => {
+              const input = document.createElement('input');
+              input.type = 'file';
+              input.multiple = true;
+              input.hidden = true;
+              input.id = id;
+              document.body.append(input);
+            }
+            """, inputId);
+        try
+        {
+            await page.Locator("#" + inputId).SetInputFilesAsync(paths);
+            await target.EvaluateAsync("""
+                (target, id) => {
+                  const dataTransfer = new DataTransfer();
+                  for (const file of document.getElementById(id).files) dataTransfer.items.add(file);
+                  for (const type of ['dragenter', 'dragover', 'drop']) {
+                    target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+                  }
+                }
+                """, inputId);
+        }
+        finally
+        {
+            if (!page.IsClosed) await page.EvaluateAsync("id => document.getElementById(id)?.remove()", inputId);
+        }
     }
 
     private static Task<bool> HasDraftFileAsync(ILocator manager, string fileName) =>
@@ -637,7 +691,7 @@ public sealed class MoodleBrowserService(
             }
             """, fileName);
 
-    private static async Task<string?> WaitForDraftFilesAsync(IPage page, ILocator manager, FilePayload[] payloads,
+    private static async Task<string?> WaitForDraftFilesAsync(IPage page, ILocator manager, string[] names,
         CancellationToken cancellationToken, ILocator? select = null)
     {
         var alerts = page.Locator(".moodle-dialogue:visible, [role='alert']:visible")
@@ -656,8 +710,8 @@ public sealed class MoodleBrowserService(
             }
 
             var allPresent = true;
-            foreach (var payload in payloads)
-                allPresent &= await HasDraftFileAsync(manager, payload.Name);
+            foreach (var name in names)
+                allPresent &= await HasDraftFileAsync(manager, name);
             if (allPresent && await manager.Locator(".dndupload-inprogress").CountAsync() == 0)
                 return null;
             await Task.Delay(250, cancellationToken);
