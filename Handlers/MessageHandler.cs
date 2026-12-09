@@ -1254,7 +1254,7 @@ public sealed class MessageHandler(
         if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
         { await answer(callback.Id, "حسابك غير معتمد لاستخدام خدمات Moodle.", cancellationToken); markAnswered(); return; }
         var parts = callback.Data!.Split(':');
-        var confirmationAction = parts[0] is "submitconfirm" or "submitretry" or "submitfilesdone" or "submitcancel" or "submitedit";
+        var confirmationAction = parts[0] is "submitconfirm" or "submitretry" or "submitfilesdone" or "submitcancel" or "submitedit" or "submitreplace";
         var argumentAction = parts[0] is "submitcourse" or "submitassign" or "submitmode" or "submitfile" or "submitdownload" or "submitdelete" or "submitdeleteyes";
         if ((!confirmationAction && !argumentAction)
             || parts.Length != (confirmationAction ? 2 : 3)
@@ -1373,7 +1373,7 @@ public sealed class MessageHandler(
                 return;
             }
             var menu = flow with { Step = AssignmentSubmissionStep.ManageFiles, RequestId = Guid.NewGuid(),
-                SubmittedFiles = result.Files, DeleteFileIndex = null, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
+                SubmittedFiles = result.Files, DeleteFileIndex = null, CanUploadReplacement = false, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
             if (!_assignmentSubmissionFlows.TryUpdate(callback.From.Id, menu, flow)) return;
             var choices = menu.SubmittedFiles.Select((name, i) => (TruncateButtonLabel(name), $"submitfile:{menu.RequestId:N}:{i}")).ToList();
             choices.Add(("إلغاء", $"submitcancel:{menu.RequestId:N}"));
@@ -1424,7 +1424,42 @@ public sealed class MessageHandler(
                         await sendDocument(chatId, stream, name, ct);
                 }, cancellationToken, removeSubmission: delete && removeSubmission);
             if (result.Message is not null && await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
-                await picker(chatId, result.Message, [("رجوع للملفات", $"submitedit:{requestId:N}")], cancellationToken);
+            {
+                var choices = new List<(string, string)> { ("رجوع للملفات", $"submitedit:{requestId:N}") };
+                if (result.Deleted)
+                {
+                    var afterDelete = flow with { RequestId = Guid.NewGuid(), DeleteFileIndex = null,
+                        SubmittedFiles = names.Where((_, i) => i != fileIndex).ToArray(),
+                        CanUploadReplacement = true, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
+                    if (!_assignmentSubmissionFlows.TryUpdate(callback.From.Id, afterDelete, flow with { DeleteFileIndex = null })) return;
+                    choices[0] = ("رجوع للملفات", $"submitedit:{afterDelete.RequestId:N}");
+                    choices.Add(("رفع ملفات بديلة", $"submitreplace:{afterDelete.RequestId:N}"));
+                }
+                await picker(chatId, result.Message, choices, cancellationToken);
+            }
+            return;
+        }
+        if (parts[0] == "submitreplace" && flow.Step == AssignmentSubmissionStep.ManageFiles
+            && flow.CanUploadReplacement && flow.Assignment is { } replacementAssignment)
+        {
+            await answer(callback.Id, "جارٍ فحص إعدادات الرفع للواجب نفسه...", cancellationToken); markAnswered();
+            var info = await moodleBrowser.GetAssignmentSubmissionInfoAsync(callback.From.Id, replacementAssignment, cancellationToken);
+            if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken)) return;
+            if (info.Kind != MoodleAssignmentSubmissionKind.Ready || !info.AllowsFiles)
+            {
+                await reply(callback.Message.Chat.Id, info.Message ?? "رفع الملفات غير متاح لهذا الواجب حالياً.", cancellationToken);
+                return;
+            }
+            var available = info.MaxFiles - (flow.SubmittedFiles?.Length ?? 0);
+            if (available <= 0)
+            {
+                await reply(callback.Message.Chat.Id, "وصل التسليم للحد الأقصى من الملفات في Moodle.", cancellationToken);
+                return;
+            }
+            var upload = flow with { Step = AssignmentSubmissionStep.AwaitingContent, Method = MoodleAssignmentSubmissionMethod.File,
+                Info = info with { MaxFiles = available }, PendingFiles = [], ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
+            if (_assignmentSubmissionFlows.TryUpdate(callback.From.Id, upload, flow))
+                await PromptForSubmissionContentAsync(callback.Message.Chat.Id, upload, reply, cancellationToken);
             return;
         }
         if (parts[0] == "submitmode" && flow.Step == AssignmentSubmissionStep.ChooseMethod)
@@ -1537,8 +1572,9 @@ public sealed class MessageHandler(
     {
         if (!flow.RequireWordAndPdf) return [];
         var files = flow.PendingFiles ?? [];
-        var hasPdf = files.Any(file => Path.GetExtension(file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase));
-        var hasWord = files.Any(file => Path.GetExtension(file.FileName) is var extension
+        var names = files.Select(file => file.FileName).Concat(flow.CanUploadReplacement ? flow.SubmittedFiles ?? [] : []);
+        var hasPdf = names.Any(name => Path.GetExtension(name).Equals(".pdf", StringComparison.OrdinalIgnoreCase));
+        var hasWord = names.Any(name => Path.GetExtension(name) is var extension
             && (extension.Equals(".doc", StringComparison.OrdinalIgnoreCase) || extension.Equals(".docx", StringComparison.OrdinalIgnoreCase)));
         var missing = new List<string>();
         if (!hasWord) missing.Add("ملف Word (.doc أو .docx)");
@@ -1733,7 +1769,7 @@ public sealed class MessageHandler(
         int? CourseId, string? CourseName, MoodleAssignment? Assignment, MoodleAssignmentSubmissionInfo? Info,
         MoodleAssignmentSubmissionMethod? Method, string? PendingText, string? PendingFileName, string? PendingMimeType,
         byte[]? PendingFileBytes, DateTimeOffset ExpiresAt, IReadOnlyList<PendingSubmissionFile>? PendingFiles = null,
-        bool RequireWordAndPdf = false, string[]? SubmittedFiles = null, int? DeleteFileIndex = null);
+        bool RequireWordAndPdf = false, string[]? SubmittedFiles = null, int? DeleteFileIndex = null, bool CanUploadReplacement = false);
     private sealed record PendingSubmissionFile(string FileName, string? MimeType, byte[] Contents);
     private sealed record AssignmentCoursePicker(Guid RequestId, IReadOnlyDictionary<int, string> Courses, DateTimeOffset ExpiresAt);
     private enum MessageRelayContentType { Text, File, Video, Voice, Photo }
