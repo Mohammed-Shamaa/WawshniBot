@@ -479,10 +479,19 @@ public sealed class MoodleBrowserService(
             return await WithStoredSessionAsync<MoodleAssignmentSubmissionResult>(stored, async page =>
             {
                 if (!IsSafeAssignmentUrl(assignment.Url)) return new(false, "رابط الواجب غير صالح.");
-                var response = await page.GotoAsync(assignment.Url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 25_000 });
-                if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase)) return new(false, "انتهت جلسة Moodle؛ أرسل /link لإعادة الربط.");
-                if (response?.Status is >= 400) return new(false, "تعذر فتح صفحة الواجب في Moodle.");
-                await OpenAssignmentSubmissionFormAsync(page);
+                async Task<string?> OpenEditorAsync()
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var response = await page.GotoAsync(assignment.Url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 25_000 });
+                    if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase))
+                        return "انتهت جلسة Moodle؛ أرسل /link لإعادة الربط.";
+                    if (response?.Status is >= 400) return "تعذر فتح صفحة الواجب في Moodle.";
+                    await OpenAssignmentSubmissionFormAsync(page);
+                    return null;
+                }
+
+                var openError = await OpenEditorAsync();
+                if (openError is not null) return new(false, openError);
                 using var uploadFiles = method == MoodleAssignmentSubmissionMethod.File ? new AssignmentUploadFiles() : null;
                 if (method == MoodleAssignmentSubmissionMethod.OnlineText)
                 {
@@ -507,9 +516,16 @@ public sealed class MoodleBrowserService(
                         return new(false, "لم يتم استلام ملفات صالحة.");
                     var paths = await uploadFiles!.WriteAsync(files, cancellationToken);
                     var error = await UploadAssignmentFilesAsync(page, paths, cancellationToken);
+                    if (error == DraftUploadTimeout)
+                    {
+                        // The first attempt never reached Save changes. Start with a fresh editor.
+                        logger.LogWarning("Moodle assignment draft did not show all {FileCount} files in time. Reopening the editor for one upload retry.", paths.Count);
+                        error = await OpenEditorAsync() ?? await UploadAssignmentFilesAsync(page, paths, cancellationToken);
+                    }
                     if (error is not null) return new(false, error);
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 var save = page.Locator("form:visible").Locator(SubmissionSaveButton).First;
                 if (await save.CountAsync() == 0) return new(false, "زر حفظ نموذج التسليم غير موجود؛ لم يتم إرسال الواجب.");
                 await save.ClickAsync();
@@ -560,6 +576,7 @@ public sealed class MoodleBrowserService(
 
     private const string SubmissionSaveButton =
         "button[name='submitbutton'], input[name='submitbutton'], button:has-text('Save changes'), button:has-text('حفظ التغييرات')";
+    private const string DraftUploadTimeout = "لم تظهر جميع الملفات في مسودة Moodle قبل انتهاء مهلة الرفع؛ لم يُحفظ التسليم.";
 
     internal sealed class AssignmentUploadFiles : IDisposable
     {
@@ -716,7 +733,7 @@ public sealed class MoodleBrowserService(
                 return null;
             await Task.Delay(250, cancellationToken);
         }
-        return "لم تظهر جميع الملفات في مسودة Moodle قبل انتهاء مهلة الرفع؛ لم يُحفظ التسليم.";
+        return DraftUploadTimeout;
     }
 
     private sealed class SubmissionFormSnapshot
