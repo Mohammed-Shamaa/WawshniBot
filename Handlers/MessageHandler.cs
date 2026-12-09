@@ -1127,7 +1127,7 @@ public sealed class MessageHandler(
         if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
         { await answer(callback.Id, "حسابك غير معتمد لاستخدام خدمات Moodle.", cancellationToken); markAnswered(); return; }
         var parts = callback.Data!.Split(':');
-        var confirmationAction = parts.Length > 0 && parts[0] is "submitconfirm" or "submitcancel";
+        var confirmationAction = parts.Length > 0 && parts[0] is "submitconfirm" or "submitretry" or "submitcancel";
         var argumentAction = parts.Length > 0 && parts[0] is "submitcourse" or "submitassign" or "submitmode";
         if ((!confirmationAction && !argumentAction)
             || parts.Length != (confirmationAction ? 2 : 3)
@@ -1159,6 +1159,11 @@ public sealed class MessageHandler(
             ClearAssignmentSubmissionFlow(callback.From.Id);
             await answer(callback.Id, "تم إلغاء التسليم.", cancellationToken); markAnswered();
             try { await edit(callback.Message.Chat.Id, callback.Message.MessageId, "تم إلغاء التسليم.", cancellationToken); } catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogDebug("Could not update cancelled submission prompt ({ExceptionType}).", ex.GetType().Name); }
+            return;
+        }
+        if (parts[0] is "submitconfirm" or "submitretry" && flow.Step == AssignmentSubmissionStep.Submitting)
+        {
+            await answer(callback.Id, "التسليم قيد الإرسال بالفعل، انتظر النتيجة.", cancellationToken); markAnswered();
             return;
         }
         if (parts[0] == "submitcourse" && flow.Step == AssignmentSubmissionStep.ChooseCourse && int.TryParse(parts[2], out var courseId)
@@ -1219,21 +1224,49 @@ public sealed class MessageHandler(
             await PromptForSubmissionContentAsync(callback.Message.Chat.Id, flow, reply, cancellationToken);
             return;
         }
-        if (parts[0] == "submitconfirm" && flow.Step == AssignmentSubmissionStep.Confirm && flow.Assignment is not null && flow.Method is not null)
+        if (parts[0] is "submitconfirm" or "submitretry" && flow.Step == AssignmentSubmissionStep.Confirm && flow.Assignment is not null && flow.Method is not null)
         {
-            if (!_assignmentSubmissionFlows.TryRemove(callback.From.Id, out var confirmedFlow))
-            { await answer(callback.Id, "تم استخدام هذا التأكيد مسبقاً.", cancellationToken); markAnswered(); return; }
+            var confirmedFlow = flow;
+            flow = flow with { Step = AssignmentSubmissionStep.Submitting, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
+            _assignmentSubmissionFlows[callback.From.Id] = flow;
             await answer(callback.Id, "جارٍ إرسال الواجب إلى Moodle...", cancellationToken); markAnswered();
             try { await edit(callback.Message.Chat.Id, callback.Message.MessageId, "جارٍ إرسال الواجب إلى Moodle...", cancellationToken); } catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogDebug("Could not update submission confirmation ({ExceptionType}).", ex.GetType().Name); }
             try
             {
                 if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
-                { await reply(callback.Message.Chat.Id, "تغير اعتماد حسابك؛ لم يتم إرسال الواجب.", cancellationToken); return; }
+                {
+                    ClearAssignmentSubmissionFlow(callback.From.Id);
+                    await reply(callback.Message.Chat.Id, "تغير اعتماد حسابك؛ لم يتم إرسال الواجب.", cancellationToken);
+                    return;
+                }
                 var result = await moodleBrowser.SubmitAssignmentAsync(callback.From.Id, confirmedFlow.Assignment!, confirmedFlow.Method!.Value,
                     confirmedFlow.PendingText, confirmedFlow.PendingFileName, confirmedFlow.PendingMimeType, confirmedFlow.PendingFileBytes, cancellationToken);
-                await reply(callback.Message.Chat.Id, result.Message, cancellationToken);
+                if (result.Success)
+                {
+                    ClearAssignmentSubmissionFlow(callback.From.Id);
+                    try { await edit(callback.Message.Chat.Id, callback.Message.MessageId, result.Message, cancellationToken); }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    { logger.LogDebug("Could not update successful assignment submission prompt ({ExceptionType}).", ex.GetType().Name); }
+                    return;
+                }
+
+                var retryFlow = confirmedFlow with { Step = AssignmentSubmissionStep.Confirm, ExpiresAt = DateTimeOffset.UtcNow.AddHours(24) };
+                _assignmentSubmissionFlows[callback.From.Id] = retryFlow;
+                var warning = result.Message.Contains("تأكد من حالته", StringComparison.OrdinalIgnoreCase)
+                    || result.Message.Contains("لم أتمكن من التحقق", StringComparison.OrdinalIgnoreCase)
+                    ? "\n\nتنبيه: Moodle لم يؤكد النتيجة بشكل قاطع. افحص حالة الواجب قبل إعادة المحاولة حتى لا يتكرر التسليم."
+                    : "\n\nاحتفظت بالواجب والملف؛ تقدر تعيد المحاولة بدون إعادة الخطوات.";
+                await picker(callback.Message.Chat.Id, $"{result.Message}{warning}",
+                    [ ("إعادة محاولة التسليم", $"submitretry:{requestId:N}"), ("إلغاء", $"submitcancel:{requestId:N}") ], cancellationToken);
             }
-            finally { if (confirmedFlow.PendingFileBytes is { Length: > 0 } data) CryptographicOperations.ZeroMemory(data); }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogWarning("Moodle assignment submission attempt failed ({ExceptionType}); preserving pending submission for retry.", exception.GetType().Name);
+                var retryFlow = confirmedFlow with { Step = AssignmentSubmissionStep.Confirm, ExpiresAt = DateTimeOffset.UtcNow.AddHours(24) };
+                _assignmentSubmissionFlows[callback.From.Id] = retryFlow;
+                await picker(callback.Message.Chat.Id, "تعذر إكمال محاولة التسليم بسبب خطأ اتصال أو خدمة. احتفظت بالنص والملف؛ أعد المحاولة من الزر بدون إعادة الخطوات. إذا كان Moodle قد استلم التسليم قبل انقطاع الاتصال، افحص حالة الواجب أولاً.",
+                    [ ("إعادة محاولة التسليم", $"submitretry:{requestId:N}"), ("إلغاء", $"submitcancel:{requestId:N}") ], cancellationToken);
+            }
             return;
         }
         await answer(callback.Id, "هذه الخطوة غير صالحة أو تم استخدامها. أرسل /submit_assignment للبدء من جديد.", cancellationToken); markAnswered();
@@ -1436,7 +1469,7 @@ public sealed class MessageHandler(
     private sealed record LinkFlow(LinkStep Step, string? StudentId, DateTimeOffset StartedAt);
     private sealed record ImageAttachment(string FileId, string MimeType, long? FileSize);
     private sealed record AudioAttachment(string FileId, string MimeType, long? FileSize);
-    private enum AssignmentSubmissionStep { ChooseCourse, ChooseAssignment, ChooseMethod, AwaitingContent, Confirm }
+    private enum AssignmentSubmissionStep { ChooseCourse, ChooseAssignment, ChooseMethod, AwaitingContent, Confirm, Submitting }
     private sealed record AssignmentSubmissionFlow(Guid RequestId, AssignmentSubmissionStep Step,
         IReadOnlyDictionary<int, string> Courses, IReadOnlyList<MoodleAssignment> Assignments,
         int? CourseId, string? CourseName, MoodleAssignment? Assignment, MoodleAssignmentSubmissionInfo? Info,
