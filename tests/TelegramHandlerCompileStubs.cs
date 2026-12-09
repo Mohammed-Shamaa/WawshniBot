@@ -23,6 +23,9 @@ public sealed class MoodleBrowserService
     public Task<MoodleAssignmentSubmissionResult> SubmitAssignmentAsync(long userId, MoodleAssignment assignment,
         MoodleAssignmentSubmissionMethod method, string? text, IReadOnlyList<MoodleAssignmentFile> files, CancellationToken cancellationToken) =>
         Task.FromResult(new MoodleAssignmentSubmissionResult(false, "unavailable"));
+    public Task<(string[] Files, string? Message)> ManageSubmissionFilesAsync(long userId, MoodleAssignment assignment,
+        string? file, bool delete, Func<Stream, string, CancellationToken, Task>? send, CancellationToken cancellationToken) =>
+        Task.FromResult<(string[], string?)>(([], "unavailable"));
     public Task<MoodleQuizResult> GetQuizzesAsync(long userId, int? courseId, CancellationToken cancellationToken) =>
         Task.FromResult(new MoodleQuizResult(MoodleQuizResultKind.Unavailable, [], 0, 0, 0, 0, 0, 0));
 }

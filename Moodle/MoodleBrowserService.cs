@@ -553,6 +553,81 @@ public sealed class MoodleBrowserService(
         finally { gate.Release(); }
     }
 
+    public async Task<(string[] Files, string? Message)> ManageSubmissionFilesAsync(long userId, MoodleAssignment assignment,
+        string? file, bool delete, Func<Stream, string, CancellationToken, Task>? send, CancellationToken cancellationToken)
+    {
+        var gate = _userLocks.GetOrAdd(userId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (!IsSafeAssignmentUrl(assignment.Url)) return ([], "رابط الواجب غير صالح.");
+            var stored = await sessions.GetAsync(userId, cancellationToken);
+            if (stored is null) return ([], "اربط حساب Moodle باستخدام /link أولاً.");
+            return await WithStoredSessionAsync<(string[], string?)>(stored, async page =>
+            {
+                var response = await page.GotoAsync(assignment.Url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 25_000 });
+                if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase))
+                    return ([], "انتهت جلسة Moodle. أرسل /link لإعادة الربط.");
+                if (response?.Ok != true) return ([], "تعذر فتح صفحة الواجب في Moodle.");
+                await OpenAssignmentSubmissionFormAsync(page);
+                if (!IsSafeAssignmentUrl(page.Url) ||
+                    System.Web.HttpUtility.ParseQueryString(new Uri(page.Url).Query).Get("action") != "editsubmission")
+                    return ([], "Moodle لا يتيح تحرير هذا التسليم حالياً.");
+
+                var manager = page.Locator("form .filemanager:visible").First;
+                if (await manager.CountAsync() == 0)
+                    return ([], "Moodle لا يتيح تحرير ملفات هذا التسليم حالياً.");
+                await manager.Locator(".fp-content:visible, .fm-empty-container:visible").First
+                    .WaitForAsync(new() { Timeout = 15_000 }).ContinueOnTimeout();
+                await manager.Locator(".filemanager-loading:visible").WaitForAsync(new()
+                    { State = WaitForSelectorState.Hidden, Timeout = 15_000 });
+                var labels = manager.Locator(".fp-filename:visible");
+                if (file is null)
+                    return ((await labels.AllTextContentsAsync()).Select(name => name.Trim())
+                        .Where(name => name.Length > 0).Distinct(StringComparer.Ordinal).ToArray(), null);
+
+                var match = labels.Filter(new() { HasTextRegex = new(@"^\s*" + System.Text.RegularExpressions.Regex.Escape(file) + @"\s*$") });
+                if (await match.CountAsync() != 1)
+                    return ([], "الملف لم يعد موجوداً أو اسمه مكرر. افتح القائمة من جديد.");
+                await match.ClickAsync();
+                if (!delete)
+                {
+                    var download = await page.RunAndWaitForDownloadAsync(
+                        () => page.Locator(".fp-file-download:visible").ClickAsync(),
+                        new() { Timeout = 60_000 });
+                    try
+                    {
+                        var path = await download.PathAsync();
+                        await using var stream = File.OpenRead(path!);
+                        if (stream.Length > 50_000_000) return ([], "حجم الملف أكبر من حد الإرسال عبر Telegram.");
+                        await send!(stream, file, cancellationToken);
+                        return ([], null);
+                    }
+                    finally { await download.DeleteAsync(); }
+                }
+
+                await page.Locator(".fp-file-delete:visible").ClickAsync();
+                await page.GetByRole(AriaRole.Button, new() { NameRegex = new("^(Yes|نعم)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).ClickAsync();
+                await match.WaitForAsync(new() { State = WaitForSelectorState.Hidden, Timeout = 20_000 });
+                var save = manager.Locator("xpath=ancestor::form[1]").Locator(SubmissionSaveButton).First;
+                await save.ClickAsync();
+                InvalidateReadCache(userId);
+                var status = page.Locator(".submissionstatustable, [data-region='submission-status']").First;
+                await status.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 15_000 }).ContinueOnTimeout();
+                var links = await status.Locator("a").AllTextContentsAsync();
+                if (await status.IsVisibleAsync() && !await save.IsVisibleAsync() && !links.Any(name => name.Trim() == file))
+                    return ([], $"تم حذف «{file}» وحفظ التغييرات في Moodle.");
+                return ([], "تعذر التحقق من حفظ الحذف. افحص حالة التسليم في Moodle.");
+            }, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning("Moodle submission file operation failed ({ExceptionType}).", exception.GetType().Name);
+            return ([], "تعذر إكمال العملية. راجع حالة التسليم في Moodle قبل إعادة المحاولة.");
+        }
+        finally { gate.Release(); }
+    }
+
     private static bool IsSafeAssignmentUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri)
         && uri.Scheme == Uri.UriSchemeHttps && uri.AbsolutePath.Equals("/mod/assign/view.php", StringComparison.OrdinalIgnoreCase)
         && IsUniversityHost(uri.ToString()) && !string.IsNullOrWhiteSpace(System.Web.HttpUtility.ParseQueryString(uri.Query).Get("id"));
@@ -563,7 +638,12 @@ public sealed class MoodleBrowserService(
         var query = System.Web.HttpUtility.ParseQueryString(editorUrl.Query);
         if (!string.Equals(query.Get("action"), "editsubmission", StringComparison.OrdinalIgnoreCase))
         {
-            var actionLink = page.Locator("a[href*='action=editsubmission'], button[data-action*='editsubmission'], button:has-text('Add submission'), button:has-text('إضافة تسليم')").First;
+            var actionLink = page.Locator("a[href*='action=editsubmission'], button[data-action*='editsubmission']")
+                .Or(page.GetByRole(AriaRole.Button, new()
+                {
+                    NameRegex = new("^(Add submission|Edit submission|إضافة تسليم|تحرير التسليم)$",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                })).First;
             if (await actionLink.CountAsync() == 0)
             {
                 actionLink = page.GetByRole(AriaRole.Link, new() { NameRegex = new System.Text.RegularExpressions.Regex("add submission|edit submission|إضافة تسليم|تحرير التسليم", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).First;

@@ -715,6 +715,7 @@ public sealed class MessageHandler(
         Func<string, string, CancellationToken, Task> answer,
         Func<long, int, string, CancellationToken, Task> edit,
         Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> coursePicker,
+        Func<long, Stream, string, CancellationToken, Task> sendDocument,
         CancellationToken cancellationToken)
     {
         var answered = false;
@@ -755,7 +756,7 @@ public sealed class MessageHandler(
             }
             if (callback.Data.StartsWith("submit", StringComparison.Ordinal))
             {
-                await HandleAssignmentSubmissionCallbackAsync(callback, reply, answer, edit, coursePicker, cancellationToken, () => answered = true);
+                await HandleAssignmentSubmissionCallbackAsync(callback, reply, answer, edit, coursePicker, sendDocument, cancellationToken, () => answered = true);
                 return;
             }
             if (callback.Data.StartsWith("relaytype:", StringComparison.Ordinal))
@@ -1245,6 +1246,7 @@ public sealed class MessageHandler(
         Func<string, string, CancellationToken, Task> answer,
         Func<long, int, string, CancellationToken, Task> edit,
         Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> picker,
+        Func<long, Stream, string, CancellationToken, Task> sendDocument,
         CancellationToken cancellationToken, Action markAnswered)
     {
         if (callback.Message!.Chat.Type != ChatType.Private || callback.Message.Chat.Id != callback.From!.Id)
@@ -1252,8 +1254,8 @@ public sealed class MessageHandler(
         if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
         { await answer(callback.Id, "حسابك غير معتمد لاستخدام خدمات Moodle.", cancellationToken); markAnswered(); return; }
         var parts = callback.Data!.Split(':');
-        var confirmationAction = parts.Length > 0 && parts[0] is "submitconfirm" or "submitretry" or "submitfilesdone" or "submitcancel";
-        var argumentAction = parts.Length > 0 && parts[0] is "submitcourse" or "submitassign" or "submitmode";
+        var confirmationAction = parts[0] is "submitconfirm" or "submitretry" or "submitfilesdone" or "submitcancel" or "submitedit";
+        var argumentAction = parts[0] is "submitcourse" or "submitassign" or "submitmode" or "submitfile" or "submitdownload" or "submitdelete" or "submitdeleteyes";
         if ((!confirmationAction && !argumentAction)
             || parts.Length != (confirmationAction ? 2 : 3)
             || !Guid.TryParseExact(parts[1], "N", out var requestId))
@@ -1340,10 +1342,15 @@ public sealed class MessageHandler(
             flow = flow with { Step = AssignmentSubmissionStep.ChooseMethod, Assignment = assignment, Info = info,
                 PendingFiles = [], RequireWordAndPdf = AssignmentRequiresWordAndPdf(assignment), ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
             _assignmentSubmissionFlows[callback.From.Id] = flow;
-            if (info.AllowsOnlineText && info.AllowsFiles)
+            var hasSubmission = assignment.Status is MoodleAssignmentStatus.Submitted or MoodleAssignmentStatus.SubmittedLate
+                or MoodleAssignmentStatus.Draft or MoodleAssignmentStatus.Graded or MoodleAssignmentStatus.NeedsRevision;
+            if (hasSubmission || (info.AllowsOnlineText && info.AllowsFiles))
             {
-                await picker(callback.Message.Chat.Id, "حدد طريقة التسليم التي يسمح بها Moodle. إذا كان المطلوب رابط فيديو، اختر النص الإلكتروني والصق الرابط.",
-                    [ ("نص إلكتروني / رابط", $"submitmode:{requestId:N}:text"), ("رفع ملف", $"submitmode:{requestId:N}:file") ], cancellationToken);
+                var choices = new List<(string, string)>();
+                if (hasSubmission && info.AllowsFiles) choices.Add(("تحرير التسليم", $"submitedit:{requestId:N}"));
+                if (info.AllowsOnlineText) choices.Add(("نص إلكتروني / رابط", $"submitmode:{requestId:N}:text"));
+                if (info.AllowsFiles) choices.Add(("رفع ملف", $"submitmode:{requestId:N}:file"));
+                await picker(callback.Message.Chat.Id, "اختر شو بدك تعمل بهذا الواجب.", choices, cancellationToken);
             }
             else
             {
@@ -1352,6 +1359,67 @@ public sealed class MessageHandler(
                 _assignmentSubmissionFlows[callback.From.Id] = flow;
                 await PromptForSubmissionContentAsync(callback.Message.Chat.Id, flow, reply, cancellationToken);
             }
+            return;
+        }
+        if (parts[0] == "submitedit" && flow.Step is AssignmentSubmissionStep.ChooseMethod or AssignmentSubmissionStep.ManageFiles
+            && flow.Assignment is { } selectedAssignment)
+        {
+            await answer(callback.Id, "جارٍ تحميل ملفات التسليم...", cancellationToken); markAnswered();
+            var result = await moodleBrowser.ManageSubmissionFilesAsync(callback.From.Id, selectedAssignment, null, false, null, cancellationToken);
+            if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken)) return;
+            if (result.Message is not null || result.Files.Length == 0)
+            {
+                await reply(callback.Message.Chat.Id, result.Message ?? "ما في ملفات في هذا التسليم.", cancellationToken);
+                return;
+            }
+            var menu = flow with { Step = AssignmentSubmissionStep.ManageFiles, RequestId = Guid.NewGuid(),
+                SubmittedFiles = result.Files, DeleteFileIndex = null, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
+            if (!_assignmentSubmissionFlows.TryUpdate(callback.From.Id, menu, flow)) return;
+            var choices = menu.SubmittedFiles.Select((name, i) => (TruncateButtonLabel(name), $"submitfile:{menu.RequestId:N}:{i}")).ToList();
+            choices.Add(("إلغاء", $"submitcancel:{menu.RequestId:N}"));
+            await picker(callback.Message.Chat.Id, "اختر الملف اللي بدك تنزّله أو تحذفه.", choices, cancellationToken);
+            return;
+        }
+        if (parts[0] is "submitfile" or "submitdownload" or "submitdelete" or "submitdeleteyes"
+            && flow.Step == AssignmentSubmissionStep.ManageFiles && flow.Assignment is { } managedAssignment
+            && flow.SubmittedFiles is { } names && int.TryParse(parts[2], out var fileIndex)
+            && fileIndex >= 0 && fileIndex < names.Length)
+        {
+            var chatId = callback.Message.Chat.Id;
+            var file = names[fileIndex];
+            var action = parts[0];
+            if (action == "submitfile")
+            {
+                await answer(callback.Id, "", cancellationToken); markAnswered();
+                await picker(chatId, file,
+                    [("تنزيل", $"submitdownload:{requestId:N}:{fileIndex}"), ("حذف الملف", $"submitdelete:{requestId:N}:{fileIndex}"),
+                     ("رجوع للملفات", $"submitedit:{requestId:N}")], cancellationToken);
+                return;
+            }
+            if (action == "submitdelete")
+            {
+                var confirmation = flow with { DeleteFileIndex = fileIndex, RequestId = Guid.NewGuid() };
+                if (!_assignmentSubmissionFlows.TryUpdate(callback.From.Id, confirmation, flow)) return;
+                await answer(callback.Id, "", cancellationToken); markAnswered();
+                await picker(chatId, $"تحذف «{file}» من تسليمك في Moodle وتحفظ التغيير؟",
+                    [("تأكيد الحذف", $"submitdeleteyes:{confirmation.RequestId:N}:{fileIndex}"), ("رجوع للملفات", $"submitedit:{confirmation.RequestId:N}")], cancellationToken);
+                return;
+            }
+            var delete = action == "submitdeleteyes";
+            if (delete && (flow.DeleteFileIndex != fileIndex || !_assignmentSubmissionFlows.TryUpdate(callback.From.Id, flow with { DeleteFileIndex = null }, flow)))
+            {
+                await answer(callback.Id, "زر التأكيد لم يعد صالحاً.", cancellationToken); markAnswered();
+                return;
+            }
+            await answer(callback.Id, delete ? "جارٍ حذف الملف من Moodle..." : "جارٍ تنزيل الملف من Moodle...", cancellationToken); markAnswered();
+            var result = await moodleBrowser.ManageSubmissionFilesAsync(callback.From.Id, managedAssignment, file, delete,
+                async (stream, name, ct) =>
+                {
+                    if (await authorization.IsApprovedAsync(callback.From.Id, ct))
+                        await sendDocument(chatId, stream, name, ct);
+                }, cancellationToken);
+            if (result.Message is not null && await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
+                await picker(chatId, result.Message, [("رجوع للملفات", $"submitedit:{requestId:N}")], cancellationToken);
             return;
         }
         if (parts[0] == "submitmode" && flow.Step == AssignmentSubmissionStep.ChooseMethod)
@@ -1654,12 +1722,13 @@ public sealed class MessageHandler(
     private sealed record LinkFlow(LinkStep Step, string? StudentId, DateTimeOffset StartedAt);
     private sealed record ImageAttachment(string FileId, string MimeType, long? FileSize);
     private sealed record AudioAttachment(string FileId, string MimeType, long? FileSize);
-    private enum AssignmentSubmissionStep { ChooseCourse, ChooseAssignment, ChooseMethod, AwaitingContent, CollectingFiles, Confirm, Submitting }
+    private enum AssignmentSubmissionStep { ChooseCourse, ChooseAssignment, ChooseMethod, AwaitingContent, CollectingFiles, Confirm, Submitting, ManageFiles }
     private sealed record AssignmentSubmissionFlow(Guid RequestId, AssignmentSubmissionStep Step,
         IReadOnlyDictionary<int, string> Courses, IReadOnlyList<MoodleAssignment> Assignments,
         int? CourseId, string? CourseName, MoodleAssignment? Assignment, MoodleAssignmentSubmissionInfo? Info,
         MoodleAssignmentSubmissionMethod? Method, string? PendingText, string? PendingFileName, string? PendingMimeType,
-        byte[]? PendingFileBytes, DateTimeOffset ExpiresAt, IReadOnlyList<PendingSubmissionFile>? PendingFiles = null, bool RequireWordAndPdf = false);
+        byte[]? PendingFileBytes, DateTimeOffset ExpiresAt, IReadOnlyList<PendingSubmissionFile>? PendingFiles = null,
+        bool RequireWordAndPdf = false, string[]? SubmittedFiles = null, int? DeleteFileIndex = null);
     private sealed record PendingSubmissionFile(string FileName, string? MimeType, byte[] Contents);
     private sealed record AssignmentCoursePicker(Guid RequestId, IReadOnlyDictionary<int, string> Courses, DateTimeOffset ExpiresAt);
     private enum MessageRelayContentType { Text, File, Video, Voice, Photo }
