@@ -429,9 +429,11 @@ public sealed class MoodleBrowserService(
                     const multiplier = /^(g|gi|gib|gb)|جيجا/.test(unit) ? 1024 ** 3 : /^(m|mi|mib|mb)|ميغا|ميجا/.test(unit) ? 1024 ** 2 : /^(k|ki|kib|kb)|كيلو/.test(unit) ? 1024 : 1;
                     labelledBytes = Math.floor(amount * multiplier);
                   }
-                  const maxBytes = Number(fileInput?.getAttribute('data-maxbytes') || form.querySelector('[data-maxbytes]')?.getAttribute('data-maxbytes') || labelledBytes);
+                  // Prefer the human-visible filemanager limits. A filepicker's temporary
+                  // input can advertise a lower per-selection limit than the assignment itself.
+                  const maxBytes = Number(labelledBytes || fileRegion?.getAttribute('data-maxbytes') || form.querySelector('[data-maxbytes]')?.getAttribute('data-maxbytes') || fileInput?.getAttribute('data-maxbytes') || 0);
                   const visibleMaxFiles = labels.match(/(?:maximum number of files|max(?:imum)? files|أقصى عدد(?: للملفات)?)[^\d]{0,30}(\d+)/i);
-                  const maxFiles = Number(fileInput?.getAttribute('data-maxfiles') || form.querySelector('[data-maxfiles]')?.getAttribute('data-maxfiles') || visibleMaxFiles?.[1] || 0);
+                  const maxFiles = Number(visibleMaxFiles?.[1] || fileRegion?.getAttribute('data-maxfiles') || form.querySelector('[data-maxfiles]')?.getAttribute('data-maxfiles') || fileInput?.getAttribute('data-maxfiles') || 0);
                   return JSON.stringify({text, files, extensions, maxBytes, maxFiles});
                 }
                 """);
@@ -495,12 +497,9 @@ public sealed class MoodleBrowserService(
                     {
                         // Moodle's standard filemanager exposes its upload input only after opening the file picker.
                         await addFile.ClickAsync();
-
-                        var uploadRepository = page.GetByText(new System.Text.RegularExpressions.Regex("^(upload a file|رفع ملف|رفع ملف جديد)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)).Last;
-                        if (await uploadRepository.CountAsync() == 0)
-                            uploadRepository = page.Locator(".fp-repo[data-repository='upload'], [data-repository='upload']").Last;
-                        if (await uploadRepository.CountAsync() == 0) return new(false, "تعذر فتح مستودع رفع الملفات في Moodle؛ لم يتم الحفظ.");
-                        await uploadRepository.ClickAsync();
+                        await page.WaitForTimeoutAsync(500);
+                        if (!await ClickUploadRepositoryAsync(page))
+                            return new(false, "فتحت نافذة ملفات Moodle، لكن لم أتعرف على خيار «Upload a file / رفع ملف»؛ لم يتم حفظ الواجب.");
 
                         var pickerInput = page.Locator("input[type='file']").Last;
                         if (await pickerInput.CountAsync() == 0) return new(false, "فتح Moodle نافذة الملفات لكن حقل اختيار الملف غير موجود؛ لم يتم الحفظ.");
@@ -589,6 +588,72 @@ public sealed class MoodleBrowserService(
             await actionLink.ClickAsync();
             await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new() { Timeout = 15_000 }).ContinueOnTimeout();
         }
+    }
+
+    private static async Task<bool> ClickUploadRepositoryAsync(IPage page)
+    {
+        var uploadPattern = new System.Text.RegularExpressions.Regex(
+            "upload\\s+(a\\s+)?file|رفع\\s+ملف|تحميل\\s+ملف|رفع\\s+ملف\\s+جديد",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            // Moodle versions and themes vary: some expose the repository as a labelled
+            // repository node, while others render a plain text link in the picker sidebar.
+            var repository = page.Locator(".fp-repo-upload, .fp-repo[data-repository='upload'], [data-repository='upload']").Last;
+            if (await repository.CountAsync() > 0 && await repository.IsVisibleAsync())
+            {
+                await repository.ClickAsync();
+                return true;
+            }
+
+            var byRole = page.GetByRole(AriaRole.Button, new() { NameRegex = uploadPattern }).Last;
+            if (await byRole.CountAsync() > 0 && await byRole.IsVisibleAsync())
+            {
+                await byRole.ClickAsync();
+                return true;
+            }
+            var byLink = page.GetByRole(AriaRole.Link, new() { NameRegex = uploadPattern }).Last;
+            if (await byLink.CountAsync() > 0 && await byLink.IsVisibleAsync())
+            {
+                await byLink.ClickAsync();
+                return true;
+            }
+            var byText = page.GetByText(uploadPattern).Last;
+            if (await byText.CountAsync() > 0 && await byText.IsVisibleAsync())
+            {
+                await byText.ClickAsync();
+                return true;
+            }
+
+            // Some Moodle themes omit useful roles and data attributes. Find a visible
+            // picker entry by its displayed label and click its containing control.
+            if (await page.EvaluateAsync<bool>("""
+        () => {
+          const pattern = /upload\s+(a\s+)?file|رفع\s+ملف|تحميل\s+ملف/i;
+          const visible = element => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+          };
+          const dialogs = [...document.querySelectorAll('[role="dialog"], .moodle-dialogue, .filepicker, .modal')].filter(visible);
+          const roots = dialogs.length ? dialogs : [document.body];
+          for (const root of roots) {
+            const candidates = [...root.querySelectorAll('a, button, [role="button"], [data-repository], .fp-repo, .fp-repo-name, span, div')]
+              .filter(element => visible(element) && pattern.test((element.innerText || element.textContent || '').trim()));
+            candidates.sort((a, b) => (a.innerText || a.textContent || '').length - (b.innerText || b.textContent || '').length);
+            for (const candidate of candidates) {
+              const control = candidate.closest('a, button, [role="button"], [data-repository], .fp-repo') || candidate;
+              if (visible(control)) { control.click(); return true; }
+            }
+          }
+          return false;
+        }
+        """)) return true;
+
+            await page.WaitForTimeoutAsync(250);
+        }
+        return false;
     }
 
     private sealed class SubmissionFormSnapshot
