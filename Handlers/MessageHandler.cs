@@ -1216,8 +1216,10 @@ public sealed class MessageHandler(
         flow = flow with { PendingText = null, PendingFileName = null, PendingMimeType = null,
             PendingFileBytes = null, PendingFiles = pendingFiles, Step = AssignmentSubmissionStep.CollectingFiles,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15) };
-        _assignmentSubmissionFlows[message.From!.Id] = flow;
         var missingRequired = MissingRequiredSubmissionFiles(flow);
+        if (pendingFiles.Count >= maxFilesAllowed && missingRequired.Count == 0)
+            flow = flow with { Step = AssignmentSubmissionStep.Confirm, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) };
+        _assignmentSubmissionFlows[message.From!.Id] = flow;
         if (pendingFiles.Count >= maxFilesAllowed && missingRequired.Count > 0)
         {
             await SafeReply(message.Chat!.Id,
@@ -1439,7 +1441,10 @@ public sealed class MessageHandler(
                 : $"لم يظهر حد Moodle؛ حد الاستلام في البوت {FormatBytes(MaxAssignmentFileBytes)}";
             var instruction = asksPdf ? "تعليمات الواجب تذكر PDF؛ تأكد أن ملفك PDF." : "";
             var maxFiles = info.MaxFiles > 0 ? $" الحد الأقصى لعدد الملفات: {info.MaxFiles}." : "";
-            await reply(chatId, $"{requiredFiles} {instruction} أرفق الملفات كـ Document. الامتدادات المقبولة: {accepted}. {maxSize}.{maxFiles} سأعرض معاينة وأطلب تأكيدك قبل التسليم.", cancellationToken);
+            var attachmentInstructions = info.MaxFiles > 1
+                ? "أرسل المرفقات كملفات (Document)، واحداً تلو الآخر، ثم اضغط «متابعة للمعاينة» عندما تنتهي."
+                : "أرسل المرفق كملف (Document).";
+            await reply(chatId, $"{requiredFiles} {instruction} {attachmentInstructions} الامتدادات المقبولة: {accepted}. {maxSize}.{maxFiles} سأعرض كل الملفات في معاينة واحدة قبل التسليم.".Trim(), cancellationToken);
         }
     }
 

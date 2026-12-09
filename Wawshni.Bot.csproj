@@ -15,5 +15,6 @@
 
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
+    <InternalsVisibleTo Include="Wawshni.Bot.IntegrationTests" />
   </ItemGroup>
 </Project>
