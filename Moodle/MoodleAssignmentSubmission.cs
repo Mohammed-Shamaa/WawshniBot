@@ -14,3 +14,5 @@ public sealed record MoodleAssignmentSubmissionInfo(
     string? Message = null);
 
 public sealed record MoodleAssignmentSubmissionResult(bool Success, string Message);
+
+public sealed record MoodleAssignmentFile(string FileName, string? MimeType, byte[] Contents);

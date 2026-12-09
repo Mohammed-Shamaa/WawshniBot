@@ -411,12 +411,13 @@ public sealed class MoodleBrowserService(
                 await OpenAssignmentSubmissionFormAsync(page);
                 var json = await page.EvaluateAsync<string>("""
                 () => {
-                  const form = document.querySelector('#mform1') || document.querySelector('form[action*="editsubmission"]') || document.querySelector('form');
+                  const forms = [...document.querySelectorAll('form')];
+                  const form = document.querySelector('#mform1') || forms.find(item => item.querySelector('[name="submitbutton"]')) || forms.find(item => item.querySelector('[data-fieldtype*="file"], [data-region*="filemanager"], .filemanager, .fp-btn-add')) || forms.find(item => item.querySelector('textarea[name*="onlinetext"], [contenteditable="true"]')) || forms[0];
                   if (!form) return JSON.stringify({text:false, files:false, extensions:[], maxBytes:0, maxFiles:0});
                   const textInputs = [...form.querySelectorAll('textarea, [contenteditable="true"], iframe')];
                   const text = textInputs.some(e => /onlinetext|editor|text/i.test((e.name || '') + ' ' + (e.id || '') + ' ' + (e.className || '')));
                   const fileInput = form.querySelector('input[type="file"]');
-                  const fileRegion = form.querySelector('[data-fieldtype="filemanager"], [data-fieldtype="filepicker"], [data-region*="filemanager"], .filemanager, .filemanager-container, .fm-content');
+                  const fileRegion = form.querySelector('[data-fieldtype*="filemanager"], [data-fieldtype="filepicker"], [data-region*="filemanager"], [id*="filemanager"], .filemanager, .filemanager-container, .fm-content, .fp-btn-add');
                   const files = !!fileInput || !!fileRegion;
                   const accept = fileInput?.getAttribute('accept') || form.querySelector('[data-filetypes]')?.getAttribute('data-filetypes') || fileRegion?.getAttribute('data-filetypes') || '';
                   const extensions = [...new Set(accept.match(/\.[a-z0-9]+/gi) || [])].map(x => x.toLowerCase());
@@ -457,6 +458,15 @@ public sealed class MoodleBrowserService(
     public async Task<MoodleAssignmentSubmissionResult> SubmitAssignmentAsync(long telegramUserId, MoodleAssignment assignment,
         MoodleAssignmentSubmissionMethod method, string? text, string? fileName, string? mimeType, byte[]? fileBytes, CancellationToken cancellationToken)
     {
+        var files = fileBytes is { Length: > 0 } && !string.IsNullOrWhiteSpace(fileName)
+            ? new[] { new MoodleAssignmentFile(fileName, mimeType, fileBytes) }
+            : [];
+        return await SubmitAssignmentAsync(telegramUserId, assignment, method, text, files, cancellationToken);
+    }
+
+    public async Task<MoodleAssignmentSubmissionResult> SubmitAssignmentAsync(long telegramUserId, MoodleAssignment assignment,
+        MoodleAssignmentSubmissionMethod method, string? text, IReadOnlyList<MoodleAssignmentFile> files, CancellationToken cancellationToken)
+    {
         var gate = _userLocks.GetOrAdd(telegramUserId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
@@ -490,55 +500,65 @@ public sealed class MoodleBrowserService(
                 }
                 else
                 {
-                    if (fileBytes is null || fileBytes.Length == 0 || string.IsNullOrWhiteSpace(fileName)) return new(false, "الملف غير صالح.");
-                    var payload = new FilePayload { Name = Path.GetFileName(fileName), MimeType = mimeType ?? "application/octet-stream", Buffer = fileBytes };
+                    if (files.Count == 0 || files.Any(file => file.Contents.Length == 0 || string.IsNullOrWhiteSpace(file.FileName)))
+                        return new(false, "لم يتم استلام ملفات صالحة.");
                     var addFile = page.Locator("form .fp-btn-add, form [data-action='add-file'], form [data-action='addfile']").First;
                     if (await addFile.CountAsync() > 0)
                     {
-                        // Moodle's standard filemanager exposes its upload input only after opening the file picker.
-                        await addFile.ClickAsync();
-                        await page.WaitForTimeoutAsync(500);
-                        if (!await ClickUploadRepositoryAsync(page))
-                            return new(false, "فتحت نافذة ملفات Moodle، لكن لم أتعرف على خيار «Upload a file / رفع ملف»؛ لم يتم حفظ الواجب.");
-
-                        var pickerInput = page.Locator("input[type='file']").Last;
-                        if (await pickerInput.CountAsync() == 0) return new(false, "فتح Moodle نافذة الملفات لكن حقل اختيار الملف غير موجود؛ لم يتم الحفظ.");
-                        await pickerInput.SetInputFilesAsync(payload);
-
-                        var uploadButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("upload this file|رفع هذا الملف|رفع الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
-                        if (await uploadButton.CountAsync() == 0) return new(false, "اختير الملف لكن زر الرفع داخل Moodle غير موجود؛ لم يتم الحفظ.");
-                        await uploadButton.ClickAsync();
-
-                        var selectButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("select this file|choose this file|اختيار هذا الملف|اختيار الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
-                        if (await selectButton.CountAsync() > 0 && await selectButton.IsVisibleAsync())
-                            await selectButton.ClickAsync();
-
-                        // On this Moodle theme, "Upload this file" closes the picker and inserts
-                        // the uploaded file into the assignment's manager; no separate Select button appears.
-                        var uploadedFileVisible = false;
-                        for (var attempt = 0; attempt < 24; attempt++)
+                        foreach (var file in files)
                         {
-                            uploadedFileVisible = await page.EvaluateAsync<bool>("""
-                            expectedName => {
-                              const form = document.querySelector('#mform1') || document.querySelector('form[action*="editsubmission"]') || document.querySelector('form');
-                              const manager = form?.querySelector('[data-fieldtype="filemanager"], [data-region*="filemanager"], .filemanager, .filemanager-container, .fm-content');
-                              if (!manager) return false;
-                              const expected = expectedName.toLocaleLowerCase();
-                              return [manager, ...manager.querySelectorAll('*')].some(element =>
-                                [element.innerText, element.textContent, element.getAttribute('title'), element.getAttribute('aria-label'), element.getAttribute('data-filename'), element.getAttribute('data-title')]
-                                  .some(value => value?.toLocaleLowerCase().includes(expected)));
+                            var payload = new FilePayload { Name = Path.GetFileName(file.FileName), MimeType = file.MimeType ?? "application/octet-stream", Buffer = file.Contents };
+                            // Moodle exposes its upload input only after opening the file picker.
+                            await addFile.ClickAsync();
+                            await page.WaitForTimeoutAsync(500);
+                            if (!await ClickUploadRepositoryAsync(page))
+                                return new(false, "فتحت نافذة ملفات Moodle، لكن لم أتعرف على خيار «Upload a file / رفع ملف»؛ لم يتم حفظ الواجب.");
+
+                            var pickerInput = page.Locator("input[type='file']").Last;
+                            if (await pickerInput.CountAsync() == 0) return new(false, "فتح Moodle نافذة الملفات لكن حقل اختيار الملف غير موجود؛ لم يتم الحفظ.");
+                            await pickerInput.SetInputFilesAsync(payload);
+
+                            var uploadButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("upload this file|رفع هذا الملف|رفع الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
+                            if (await uploadButton.CountAsync() == 0) return new(false, "اختير الملف لكن زر الرفع داخل Moodle غير موجود؛ لم يتم الحفظ.");
+                            await uploadButton.ClickAsync();
+
+                            var serverError = await ReadVisibleUploadErrorAsync(page);
+                            if (!string.IsNullOrWhiteSpace(serverError))
+                                return new(false, $"رفض مستودع Moodle رفع الملف «{Path.GetFileName(file.FileName)}»: {serverError}. لم يتم حفظ التسليم؛ أعد المحاولة لاحقاً.");
+
+                            var selectButton = page.GetByRole(AriaRole.Button, new() { NameRegex = new System.Text.RegularExpressions.Regex("select this file|choose this file|اختيار هذا الملف|اختيار الملف", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).Last;
+                            if (await selectButton.CountAsync() > 0 && await selectButton.IsVisibleAsync())
+                                await selectButton.ClickAsync();
+
+                            // On this Moodle theme, uploading closes the picker and inserts
+                            // the file into the assignment manager without another Select button.
+                            var uploadedFileVisible = false;
+                            for (var attempt = 0; attempt < 24; attempt++)
+                            {
+                                uploadedFileVisible = await page.EvaluateAsync<bool>("""
+                                expectedName => {
+                                  const forms = [...document.querySelectorAll('form')];
+                                  const form = document.querySelector('#mform1') || forms.find(item => item.querySelector('[name="submitbutton"]')) || forms.find(item => item.querySelector('[data-fieldtype*="file"], .filemanager, .fp-btn-add')) || forms[0];
+                                  const manager = form?.querySelector('[data-fieldtype*="filemanager"], [data-region*="filemanager"], [id*="filemanager"], .filemanager, .filemanager-container, .fm-content');
+                                  if (!manager) return false;
+                                  const expected = expectedName.toLocaleLowerCase();
+                                  return [manager, ...manager.querySelectorAll('*')].some(element =>
+                                    [element.innerText, element.textContent, element.getAttribute('title'), element.getAttribute('aria-label'), element.getAttribute('data-filename'), element.getAttribute('data-title')]
+                                      .some(value => value?.toLocaleLowerCase().includes(expected)));
+                                }
+                                """, Path.GetFileName(file.FileName));
+                                if (uploadedFileVisible) break;
+                                await page.WaitForTimeoutAsync(250);
                             }
-                            """, Path.GetFileName(fileName));
-                            if (uploadedFileVisible) break;
-                            await page.WaitForTimeoutAsync(250);
+                            if (!uploadedFileVisible) return new(false, $"لم يظهر الملف «{Path.GetFileName(file.FileName)}» داخل مدير ملفات الواجب في Moodle؛ لم يتم حفظ التغييرات.");
                         }
-                        if (!uploadedFileVisible) return new(false, "لم يظهر الملف المرفوع داخل مدير ملفات الواجب في Moodle؛ لم يتم حفظ التغييرات.");
                     }
                     else
                     {
                         var input = page.Locator("form input[type='file']").First;
                         if (await input.CountAsync() == 0) return new(false, "لم أجد مدير الملفات أو حقل رفع مباشر في نموذج Moodle؛ لم يتم الحفظ.");
-                        await input.SetInputFilesAsync(payload);
+                        await input.SetInputFilesAsync(files.Select(file => new FilePayload
+                        { Name = Path.GetFileName(file.FileName), MimeType = file.MimeType ?? "application/octet-stream", Buffer = file.Contents }).ToArray());
                     }
                 }
 
@@ -654,6 +674,31 @@ public sealed class MoodleBrowserService(
             await page.WaitForTimeoutAsync(250);
         }
         return false;
+    }
+
+    private static async Task<string?> ReadVisibleUploadErrorAsync(IPage page)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var message = await page.EvaluateAsync<string?>("""
+            () => {
+              const visible = element => {
+                const style = getComputedStyle(element);
+                const rect = element.getBoundingClientRect();
+                return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+              };
+              const dialogs = [...document.querySelectorAll('[role="alert"], [role="dialog"], .moodle-dialogue, .modal, .alert-danger')].filter(visible);
+              for (const element of dialogs) {
+                const text = (element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim();
+                if (/error connecting to the server|خطأ في الاتصال بالخادم|تعذر الاتصال بالخادم/i.test(text)) return text.slice(0, 300);
+              }
+              return null;
+            }
+            """);
+            if (!string.IsNullOrWhiteSpace(message)) return message;
+            await page.WaitForTimeoutAsync(250);
+        }
+        return null;
     }
 
     private sealed class SubmissionFormSnapshot
