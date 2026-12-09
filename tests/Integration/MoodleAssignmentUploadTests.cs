@@ -7,6 +7,28 @@ namespace Wawshni.Bot.Tests.Integration;
 public sealed class MoodleAssignmentUploadTests
 {
     [Theory]
+    [InlineData("Download", "Delete")]
+    [InlineData("التنزيل", "حذف")]
+    public async Task Finds_localized_file_actions_inside_the_dialog(string download, string delete)
+    {
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new()
+        {
+            Channel = Environment.GetEnvironmentVariable("MOODLE_TEST_BROWSER_CHANNEL")
+        });
+        var page = await browser.NewPageAsync();
+        await page.SetContentAsync($"""
+            <button>{delete}</button>
+            <div role="dialog" aria-label="Edit">
+                <button>{download}</button>
+                <button>{delete}</button>
+            </div>
+            """);
+        Assert.Equal(1, await MoodleBrowserService.SubmissionFileAction(page, ".fp-file-download", "Download|التنزيل|تنزيل").CountAsync());
+        Assert.Equal(1, await MoodleBrowserService.SubmissionFileAction(page, ".fp-file-delete", "Delete|حذف").CountAsync());
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(false, false)]

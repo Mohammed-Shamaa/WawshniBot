@@ -618,7 +618,7 @@ public sealed class MoodleBrowserService(
                 if (!delete)
                 {
                     var download = await page.RunAndWaitForDownloadAsync(
-                        () => page.Locator(".fp-file-download:visible").ClickAsync(),
+                        () => SubmissionFileAction(page, ".fp-file-download", "Download|التنزيل|تنزيل").ClickAsync(),
                         new() { Timeout = 60_000 });
                     try
                     {
@@ -631,7 +631,7 @@ public sealed class MoodleBrowserService(
                     finally { await download.DeleteAsync(); }
                 }
 
-                await page.Locator(".fp-file-delete:visible").ClickAsync();
+                await SubmissionFileAction(page, ".fp-file-delete", "Delete|حذف").ClickAsync();
                 await page.GetByRole(AriaRole.Button, new() { NameRegex = new("^(Yes|نعم)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) }).ClickAsync();
                 await match.WaitForAsync(new() { State = WaitForSelectorState.Hidden, Timeout = 20_000 });
                 var save = manager.Locator("xpath=ancestor::form[1]").Locator(SubmissionSaveButton).First;
@@ -659,6 +659,16 @@ public sealed class MoodleBrowserService(
         $"a[href*='/mod/assign/view.php'][href*='action={action}&']:visible, " +
         $"form:has(input[name='action'][value='{action}']) button[type='submit']:visible, " +
         $"form:has(input[name='action'][value='{action}']) input[type='submit']:visible");
+
+    internal static ILocator SubmissionFileAction(IPage page, string controlClass, string labels)
+    {
+        var dialog = page.Locator("[role='dialog']:visible, .moodle-dialogue:visible");
+        return page.Locator(controlClass + ":visible")
+            .Or(dialog.GetByRole(AriaRole.Button, new()
+            {
+                NameRegex = new($"^({labels})$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+            }));
+    }
 
     private static bool IsSafeAssignmentUrl(string value) => Uri.TryCreate(value, UriKind.Absolute, out var uri)
         && uri.Scheme == Uri.UriSchemeHttps && uri.AbsolutePath.Equals("/mod/assign/view.php", StringComparison.OrdinalIgnoreCase)
