@@ -56,7 +56,8 @@ public sealed class MessageHandler(
         Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> coursePicker,
         Func<long, Message, string, CancellationToken, Task> relayMessageToAdmin,
         Func<long, Message, CancellationToken, Task> relayMessageToUser,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? botUsername = null)
     {
         if (message.From is null || message.Chat is null) return;
         var imageAttachment = GetImageAttachment(message);
@@ -188,6 +189,18 @@ public sealed class MessageHandler(
                     await SafeReply(message.Chat.Id, RejectedAccessNotice, reply, cancellationToken);
                     return;
             }
+        }
+
+        if (!_flows.ContainsKey(userId) && !_messageRelayFlows.ContainsKey(userId)
+            && (command == "/share" || (NaturalLanguageCommandRouter.IsBotShareLinkRequest(messageText)
+                && (!_assignmentSubmissionFlows.TryGetValue(userId, out var activeSubmission)
+                    || activeSubmission.Step is not (AssignmentSubmissionStep.AwaitingContent or AssignmentSubmissionStep.CollectingFiles)))))
+        {
+            var shareReply = string.IsNullOrWhiteSpace(botUsername)
+                ? "رابط وشوشني مش متاح حالياً."
+                : $"تفضل، هاد رابط وشوشني على تيليجرام 👋\nhttps://t.me/{botUsername}";
+            await SafeReply(message.Chat.Id, shareReply, reply, cancellationToken);
+            return;
         }
 
         var registrationStatus = await authorization.GetStatusAsync(userId, cancellationToken);

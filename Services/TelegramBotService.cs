@@ -16,6 +16,7 @@ public sealed class TelegramBotService : IUpdateHandler
         TimeSpan.FromSeconds(30)
     ];
     private TelegramBotClient? _client;
+    private string? _botUsername;
     private readonly MessageHandler _handler;
     private readonly ILogger<TelegramBotService> _logger;
     private CancellationTokenSource? _pollingCancellation;
@@ -44,6 +45,7 @@ public sealed class TelegramBotService : IUpdateHandler
         }
         _client = new TelegramBotClient(token);
         var me = await _client.GetMe(cancellationToken);
+        _botUsername = me.Username;
         _logger.LogInformation("Starting long polling for @{BotUsername}.", me.Username);
         var conflictAttempt = 0;
         while (!cancellationToken.IsCancellationRequested)
@@ -134,7 +136,7 @@ public sealed class TelegramBotService : IUpdateHandler
                     await botClient.SendMessage(userId, "💌 رد من المهندس محمد:", cancellationToken: ct);
                     await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
                 },
-                cancellationToken);
+                cancellationToken, _botUsername);
             Interlocked.Exchange(ref _lastSuccessfulUpdateTicks, DateTimeOffset.UtcNow.Ticks);
             return;
         }

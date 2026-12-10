@@ -5,6 +5,17 @@ namespace Wawshni.Bot.Services;
 /// <summary>Maps clear, common user requests to existing safe Telegram commands without an extra AI call.</summary>
 public static partial class NaturalLanguageCommandRouter
 {
+    public static bool IsBotShareLinkRequest(string message)
+    {
+        var text = Normalize(message);
+        if (IsNegated(text)) return false;
+        return IsStandaloneRequest(text, "رابط المشاركة", "لينك المشاركة", "share link")
+            || ContainsAny(text, "رابط مشاركة وشوشني", "لينك مشاركة وشوشني", "رابط وشوشني", "لينك وشوشني",
+                "رابط البوت", "لينك البوت", "رابطك", "لينكك", "your share link", "your bot link",
+                "link to your bot", "wawshni link", "link to wawshni", "share the bot link")
+            || (ContainsAny(text, "رابط المشاركة", "لينك المشاركة", "share link") && IsRetrievalRequest(text));
+    }
+
     public static string? MapToCommand(string message)
     {
         var text = Normalize(message);
