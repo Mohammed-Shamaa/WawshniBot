@@ -36,31 +36,24 @@ public sealed class MessageHandler(
     internal const string AdministratorReplyHeader = "💌 رد من المهندس محمد:";
     internal const string AdministratorReplyNotice = AdministratorReplyHeader + "\nللرد، اختار Reply على هاي الرسالة واكتب ردّك.";
     private const string RelayReplyHint = "للرد: اختار Reply على هاي الرسالة واكتب ردّك.";
-    private readonly ConcurrentDictionary<(long BotId, long AdminChatId, int MessageId), RelayedMessageRecipient> _relayedMessages = new();
     private readonly ConcurrentDictionary<long, AdminReplyFlow> _adminReplyFlows = new();
     private readonly ConcurrentDictionary<long, RelayedMessageRecipient> _lastRelayedRecipients = new();
     private readonly ConcurrentDictionary<long, LegacyReplyConfirmation> _legacyReplies = new();
 
-    public async Task TrackRelayedMessageAsync(long botId, long administratorId, long senderId, int administratorMessageId,
+    public async Task<bool> TrackRelayedMessageAsync(long botId, long administratorId, long senderId, int administratorMessageId,
         CancellationToken cancellationToken)
     {
-        var recipient = new RelayedMessageRecipient(administratorId, senderId, DateTimeOffset.UtcNow.AddDays(7));
-        _relayedMessages[(botId, administratorId, administratorMessageId)] = recipient;
-        _lastRelayedRecipients[administratorId] = recipient;
-        if (_relayedMessages.Count > 1000)
-        {
-            var now = DateTimeOffset.UtcNow;
-            foreach (var (key, tracked) in _relayedMessages)
-                if (tracked.ExpiresAt <= now) _relayedMessages.TryRemove(key, out _);
-        }
         try
         {
-            await users.SaveRelayReplyAsync(botId, administratorId, administratorMessageId, senderId, cancellationToken);
+            if (await users.SaveRelayReplyAsync(botId, administratorId, administratorMessageId, senderId, cancellationToken))
+                return true;
+            logger.LogWarning("Ignored an attempt to change the recipient of a saved Telegram reply route.");
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger.LogWarning("Could not persist the Telegram reply route ({ExceptionType}).", exception.GetType().Name);
         }
+        return false;
     }
 
     public async Task TrackAdministratorReplyAsync(long botId, long userChatId, long administratorId, int messageId,
@@ -68,7 +61,8 @@ public sealed class MessageHandler(
     {
         try
         {
-            await users.SaveRelayReplyAsync(botId, userChatId, messageId, administratorId, cancellationToken);
+            if (!await users.SaveRelayReplyAsync(botId, userChatId, messageId, administratorId, cancellationToken))
+                logger.LogWarning("Ignored an attempt to change the administrator of a saved Telegram reply route.");
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -129,12 +123,13 @@ public sealed class MessageHandler(
         var command = messageText.Split(' ', 2)[0].Split('@', 2)[0].ToLowerInvariant();
         if (isAdmin)
         {
-            if (botId is long currentBot && message.Chat.Id == userId && message.ReplyToMessage is { } replied
-                && replied.From?.Id == currentBot)
+            if (!command.StartsWith('/') && botId is long currentBot && IsReplyToBotInPrivateChat(message, currentBot)
+                && message.ReplyToMessage is { } replied)
             {
                 var replyRecipient = await FindRelayedRecipientAsync(currentBot, userId, replied.MessageId, cancellationToken);
                 if (replyRecipient is not null)
                 {
+                    _adminReplyFlows.TryRemove(userId, out _);
                     await DeliverAdminReplyAsync(userId, replyRecipient, message, relayMessageToUser, reply, cancellationToken);
                     return;
                 }
@@ -152,14 +147,22 @@ public sealed class MessageHandler(
                     if (string.IsNullOrWhiteSpace(name)) name = sender.Username ?? "المستخدم";
                     var pending = new LegacyReplyConfirmation(Guid.NewGuid(), currentBot, replied.MessageId,
                         sender.TelegramUserId, message, DateTimeOffset.UtcNow.AddMinutes(10));
+                    _adminReplyFlows.TryRemove(userId, out _);
                     _legacyReplies[userId] = pending;
                     await coursePicker(message.Chat.Id, $"هاي رسالة قديمة. أكّد إنك بدك تبعت ردّك إلى {name} ({sender.TelegramUserId}).",
                         [("إرسال الرد", $"legacyreply:send:{pending.Id:N}"), ("إلغاء", $"legacyreply:cancel:{pending.Id:N}")], cancellationToken);
                     return;
                 }
+                await SafeReply(message.Chat.Id, "ما قدرت أحدد مستلم لهاي الرسالة، لذلك ما أرسلت الرد.", reply, cancellationToken);
+                return;
             }
             if (_adminReplyFlows.TryGetValue(userId, out var adminReplyFlow))
             {
+                if (!command.StartsWith('/') && message.ReplyToMessage is not null)
+                {
+                    await SafeReply(message.Chat.Id, "هاي الرسالة مش مربوطة بمستلم. اعمل Reply على رسالة الشخص اللي بدك ترد عليه.", reply, cancellationToken);
+                    return;
+                }
                 if (command == "/cancel")
                 {
                     _adminReplyFlows.TryRemove(userId, out _);
@@ -195,39 +198,48 @@ public sealed class MessageHandler(
                 return;
             }
         }
-        if (!isAdmin && message.Chat.Id == userId && !command.StartsWith('/')
-            && botId is long replyBotId && message.ReplyToMessage is { } repliedToAdmin
-            && repliedToAdmin.From?.Id == replyBotId && authorization.AdministratorId is long configuredAdmin
-            && (IsAdministratorReplyNotice(repliedToAdmin.Text)
-                || await users.FindRelayReplyAsync(replyBotId, userId, repliedToAdmin.MessageId, cancellationToken) == configuredAdmin))
+        if (!isAdmin && !command.StartsWith('/') && botId is long replyBotId
+            && IsReplyToBotInPrivateChat(message, replyBotId) && message.ReplyToMessage is { } repliedToAdmin)
         {
-            if (!await authorization.IsApprovedAsync(userId, cancellationToken))
+            var savedAdmin = await users.FindRelayReplyAsync(replyBotId, userId, repliedToAdmin.MessageId, cancellationToken);
+            if (savedAdmin is not long configuredAdmin || configuredAdmin != authorization.AdministratorId)
             {
-                await SafeReply(message.Chat.Id, "إرسال الرد متاح للحسابات المعتمدة. أرسل /my_access لمعرفة حالتك.", reply, cancellationToken);
+                if (savedAdmin is not null || IsAdministratorReplyNotice(repliedToAdmin.Text) || _messageRelayFlows.ContainsKey(userId))
+                {
+                    await SafeReply(message.Chat.Id, "ما قدرت أتحقق من المستلم. اعمل Reply على رسالة جديدة من محمد.", reply, cancellationToken);
+                    return;
+                }
+            }
+            else
+            {
+                if (!await authorization.IsApprovedAsync(userId, cancellationToken))
+                {
+                    await SafeReply(message.Chat.Id, "إرسال الرد متاح للحسابات المعتمدة. أرسل /my_access لمعرفة حالتك.", reply, cancellationToken);
+                    return;
+                }
+                if (_flows.ContainsKey(userId))
+                {
+                    await SafeReply(message.Chat.Id, "كمّل ربط Moodle أو أرسل /cancel أولاً، وبعدها ابعت ردّك لمحمد.", reply, cancellationToken);
+                    return;
+                }
+                if (!HasRelayableContent(message))
+                {
+                    await SafeReply(message.Chat.Id, "ابعث نص أو مرفق كـ Reply على رسالة محمد.", reply, cancellationToken);
+                    return;
+                }
+                try
+                {
+                    await relayMessageToAdmin(configuredAdmin, message, BuildRelayNotice(message, "رد على رسالتك"), cancellationToken);
+                    _messageRelayFlows.TryRemove(userId, out _);
+                    await SafeReply(message.Chat.Id, "وصل ردّك للمهندس محمد 💌", reply, cancellationToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    logger.LogWarning("Could not relay a Telegram reply to the administrator ({ExceptionType}).", exception.GetType().Name);
+                    await SafeReply(message.Chat.Id, "تعذر إيصال ردّك. جرّب تعمل Reply مرة ثانية.", reply, cancellationToken);
+                }
                 return;
             }
-            if (_flows.ContainsKey(userId))
-            {
-                await SafeReply(message.Chat.Id, "كمّل ربط Moodle أو أرسل /cancel أولاً، وبعدها ابعت ردّك لمحمد.", reply, cancellationToken);
-                return;
-            }
-            if (!HasRelayableContent(message))
-            {
-                await SafeReply(message.Chat.Id, "ابعث نص أو مرفق كـ Reply على رسالة محمد.", reply, cancellationToken);
-                return;
-            }
-            try
-            {
-                await relayMessageToAdmin(configuredAdmin, message, BuildRelayNotice(message, "رد على رسالتك"), cancellationToken);
-                _messageRelayFlows.TryRemove(userId, out _);
-                await SafeReply(message.Chat.Id, "وصل ردّك للمهندس محمد 💌", reply, cancellationToken);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                logger.LogWarning("Could not relay a Telegram reply to the administrator ({ExceptionType}).", exception.GetType().Name);
-                await SafeReply(message.Chat.Id, "تعذر إيصال ردّك. جرّب تعمل Reply مرة ثانية.", reply, cancellationToken);
-            }
-            return;
         }
         if (_messageRelayFlows.TryGetValue(userId, out var relayFlow))
         {
@@ -895,7 +907,11 @@ public sealed class MessageHandler(
                     await SafeReply(adminId, "المستلم لم يعد معتمداً.", reply, cancellationToken);
                     return;
                 }
-                await TrackRelayedMessageAsync(pending.BotId, adminId, pending.SenderId, pending.RelayMessageId, cancellationToken);
+                if (!await TrackRelayedMessageAsync(pending.BotId, adminId, pending.SenderId, pending.RelayMessageId, cancellationToken))
+                {
+                    await SafeReply(adminId, "تعذر تثبيت المستلم لهاي الرسالة، لذلك ما أرسلت الرد.", reply, cancellationToken);
+                    return;
+                }
                 await DeliverAdminReplyAsync(adminId, new RelayedMessageRecipient(adminId, pending.SenderId, DateTimeOffset.MaxValue),
                     pending.Reply, relayMessageToUser, reply, cancellationToken);
                 return;
@@ -1160,15 +1176,17 @@ public sealed class MessageHandler(
     private async Task<RelayedMessageRecipient?> FindRelayedRecipientAsync(long botId, long administratorId,
         int administratorMessageId, CancellationToken cancellationToken)
     {
-        if (_relayedMessages.TryGetValue((botId, administratorId, administratorMessageId), out var recipient)
-            && recipient.ExpiresAt > DateTimeOffset.UtcNow)
-            return recipient;
         var saved = await users.FindRelayReplyAsync(botId, administratorId, administratorMessageId, cancellationToken);
         return saved is long senderId ? new RelayedMessageRecipient(administratorId, senderId, DateTimeOffset.MaxValue) : null;
     }
 
     internal static bool IsAdministratorReplyNotice(string? text) =>
         text is AdministratorReplyHeader or AdministratorReplyNotice;
+
+    internal static bool IsReplyToBotInPrivateChat(Message message, long botId) =>
+        message.Chat.Type == ChatType.Private && message.From?.Id == message.Chat.Id
+        && message.ReplyToMessage is { } original && original.Chat.Id == message.Chat.Id
+        && original.From?.Id == botId;
 
     private static string BuildRelayNotice(Message message, string type)
     {

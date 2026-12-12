@@ -1,10 +1,35 @@
 using Wawshni.Bot.Handlers;
+using Telegram.Bot.Types;
+using Telegram.Bot.Types.Enums;
 using Xunit;
 
 namespace Wawshni.Bot.Tests;
 
 public sealed class TelegramRelayReplyTests
 {
+    [Theory]
+    [InlineData(ChatType.Private, 100, 100, 100, 200, true)]
+    [InlineData(ChatType.Private, 101, 100, 100, 200, false)]
+    [InlineData(ChatType.Private, 100, 100, 101, 200, false)]
+    [InlineData(ChatType.Private, 100, 100, 100, 201, false)]
+    [InlineData(ChatType.Group, 100, 100, 100, 200, false)]
+    public void Reply_target_must_be_from_this_bot_in_the_same_private_chat(ChatType chatType, long senderId,
+        long chatId, long originalChatId, long originalSenderId, bool expected)
+    {
+        var reply = new Message
+        {
+            Chat = new Chat { Id = chatId, Type = chatType },
+            From = new User { Id = senderId },
+            ReplyToMessage = new Message
+            {
+                Chat = new Chat { Id = originalChatId, Type = ChatType.Private },
+                From = new User { Id = originalSenderId }
+            }
+        };
+
+        Assert.Equal(expected, MessageHandler.IsReplyToBotInPrivateChat(reply, 200));
+    }
+
     [Theory]
     [InlineData(MessageHandler.AdministratorReplyHeader, true)]
     [InlineData(MessageHandler.AdministratorReplyNotice, true)]

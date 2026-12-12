@@ -53,20 +53,21 @@ public sealed class TelegramUserRepository(NeonDatabaseReadiness database)
         CREATE INDEX IF NOT EXISTS ix_telegram_relay_replies_expires ON telegram_relay_replies (expires_at);
         """;
 
-    public async Task SaveRelayReplyAsync(long botId, long adminChatId, int messageId, long senderId,
+    public async Task<bool> SaveRelayReplyAsync(long botId, long adminChatId, int messageId, long senderId,
         CancellationToken cancellationToken)
     {
         const string sql = """
             INSERT INTO telegram_relay_replies (bot_id, admin_chat_id, message_id, sender_id, expires_at)
             VALUES (@bot, @chat, @message, @sender, 'infinity')
-            ON CONFLICT (bot_id, admin_chat_id, message_id) DO NOTHING;
+            ON CONFLICT (bot_id, admin_chat_id, message_id) DO UPDATE SET expires_at = EXCLUDED.expires_at
+            WHERE telegram_relay_replies.sender_id = EXCLUDED.sender_id;
             """;
         await using var command = RequireDataSource().CreateCommand(sql);
         command.Parameters.AddWithValue("bot", botId);
         command.Parameters.AddWithValue("chat", adminChatId);
         command.Parameters.AddWithValue("message", messageId);
         command.Parameters.AddWithValue("sender", senderId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     public async Task<long?> FindRelayReplyAsync(long botId, long adminChatId,
