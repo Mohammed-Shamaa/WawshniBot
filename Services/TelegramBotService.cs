@@ -100,8 +100,10 @@ public sealed class TelegramBotService : IUpdateHandler
     {
         async Task RelayReplyAsync(long userId, Message sourceMessage, CancellationToken ct)
         {
-            await botClient.SendMessage(userId, "💌 رد من المهندس محمد:", cancellationToken: ct);
-            await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
+            await botClient.SendMessage(userId, MessageHandler.AdministratorReplyNotice, cancellationToken: ct);
+            var copied = await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
+            if (_botId is long botId)
+                await _handler.TrackAdministratorReplyAsync(botId, userId, sourceMessage.Chat.Id, copied.Id, ct);
         }
 
         if (update.Message is { } message)

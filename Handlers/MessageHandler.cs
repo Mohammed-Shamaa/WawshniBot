@@ -33,6 +33,8 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
+    internal const string AdministratorReplyHeader = "💌 رد من المهندس محمد:";
+    internal const string AdministratorReplyNotice = AdministratorReplyHeader + "\nللرد، اختار Reply على هاي الرسالة واكتب ردّك.";
     private const string RelayReplyHint = "للرد: اختار Reply على هاي الرسالة واكتب ردّك.";
     private readonly ConcurrentDictionary<(long BotId, long AdminChatId, int MessageId), RelayedMessageRecipient> _relayedMessages = new();
     private readonly ConcurrentDictionary<long, AdminReplyFlow> _adminReplyFlows = new();
@@ -58,6 +60,19 @@ public sealed class MessageHandler(
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger.LogWarning("Could not persist the Telegram reply route ({ExceptionType}).", exception.GetType().Name);
+        }
+    }
+
+    public async Task TrackAdministratorReplyAsync(long botId, long userChatId, long administratorId, int messageId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await users.SaveRelayReplyAsync(botId, userChatId, messageId, administratorId, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning("Could not persist the route back to the Telegram administrator ({ExceptionType}).", exception.GetType().Name);
         }
     }
 
@@ -179,6 +194,40 @@ public sealed class MessageHandler(
                 }
                 return;
             }
+        }
+        if (!isAdmin && message.Chat.Id == userId && !command.StartsWith('/')
+            && botId is long replyBotId && message.ReplyToMessage is { } repliedToAdmin
+            && repliedToAdmin.From?.Id == replyBotId && authorization.AdministratorId is long configuredAdmin
+            && (IsAdministratorReplyNotice(repliedToAdmin.Text)
+                || await users.FindRelayReplyAsync(replyBotId, userId, repliedToAdmin.MessageId, cancellationToken) == configuredAdmin))
+        {
+            if (!await authorization.IsApprovedAsync(userId, cancellationToken))
+            {
+                await SafeReply(message.Chat.Id, "إرسال الرد متاح للحسابات المعتمدة. أرسل /my_access لمعرفة حالتك.", reply, cancellationToken);
+                return;
+            }
+            if (_flows.ContainsKey(userId))
+            {
+                await SafeReply(message.Chat.Id, "كمّل ربط Moodle أو أرسل /cancel أولاً، وبعدها ابعت ردّك لمحمد.", reply, cancellationToken);
+                return;
+            }
+            if (!HasRelayableContent(message))
+            {
+                await SafeReply(message.Chat.Id, "ابعث نص أو مرفق كـ Reply على رسالة محمد.", reply, cancellationToken);
+                return;
+            }
+            try
+            {
+                await relayMessageToAdmin(configuredAdmin, message, BuildRelayNotice(message, "رد على رسالتك"), cancellationToken);
+                _messageRelayFlows.TryRemove(userId, out _);
+                await SafeReply(message.Chat.Id, "وصل ردّك للمهندس محمد 💌", reply, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger.LogWarning("Could not relay a Telegram reply to the administrator ({ExceptionType}).", exception.GetType().Name);
+                await SafeReply(message.Chat.Id, "تعذر إيصال ردّك. جرّب تعمل Reply مرة ثانية.", reply, cancellationToken);
+            }
+            return;
         }
         if (_messageRelayFlows.TryGetValue(userId, out var relayFlow))
         {
@@ -314,13 +363,7 @@ public sealed class MessageHandler(
             var relayDelivered = false;
             try
             {
-                var senderName = string.Join(" ", new[] { message.From.FirstName, message.From.LastName }.Where(value => !string.IsNullOrWhiteSpace(value)));
-                if (string.IsNullOrWhiteSpace(senderName)) senderName = "غير متاح";
-                var username = string.IsNullOrWhiteSpace(message.From.Username) ? "غير متاح" : "@" + message.From.Username;
-                var profileLink = string.IsNullOrWhiteSpace(message.From.Username)
-                    ? $"tg://user?id={userId}"
-                    : $"https://t.me/{message.From.Username}";
-                var details = $"{RelayNoticeHeader}\n📦 النوع: {RelayContentTypeArabic(relayFlow.ContentType.Value)}\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\n{RelayReplyHint}";
+                var details = BuildRelayNotice(message, RelayContentTypeArabic(relayFlow.ContentType.Value));
                 await relayMessageToAdmin(recipientId, message, details, cancellationToken);
                 relayDelivered = true;
                 var recipient = new RelayedMessageRecipient(recipientId, userId, DateTimeOffset.UtcNow.AddDays(7));
@@ -1122,6 +1165,19 @@ public sealed class MessageHandler(
             return recipient;
         var saved = await users.FindRelayReplyAsync(botId, administratorId, administratorMessageId, cancellationToken);
         return saved is long senderId ? new RelayedMessageRecipient(administratorId, senderId, DateTimeOffset.MaxValue) : null;
+    }
+
+    internal static bool IsAdministratorReplyNotice(string? text) =>
+        text is AdministratorReplyHeader or AdministratorReplyNotice;
+
+    private static string BuildRelayNotice(Message message, string type)
+    {
+        var sender = message.From!;
+        var name = string.Join(" ", new[] { sender.FirstName, sender.LastName }.Where(part => !string.IsNullOrWhiteSpace(part)));
+        if (name.Length == 0) name = "غير متاح";
+        var username = string.IsNullOrWhiteSpace(sender.Username) ? "غير متاح" : "@" + sender.Username;
+        var profile = string.IsNullOrWhiteSpace(sender.Username) ? $"tg://user?id={sender.Id}" : $"https://t.me/{sender.Username}";
+        return $"{RelayNoticeHeader}\n📦 النوع: {type}\n👤 المرسل: {name}\n🔹 Username: {username}\n🆔 Telegram ID: {sender.Id}\n🔗 محادثة المرسل: {profile}\n\n{RelayReplyHint}";
     }
 
     internal static long? ReadLegacyRelayRecipient(string text)
