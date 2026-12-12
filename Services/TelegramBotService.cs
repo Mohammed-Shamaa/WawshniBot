@@ -17,6 +17,7 @@ public sealed class TelegramBotService : IUpdateHandler
     ];
     private TelegramBotClient? _client;
     private string? _botUsername;
+    private long? _botId;
     private readonly MessageHandler _handler;
     private readonly ILogger<TelegramBotService> _logger;
     private CancellationTokenSource? _pollingCancellation;
@@ -46,6 +47,7 @@ public sealed class TelegramBotService : IUpdateHandler
         _client = new TelegramBotClient(token);
         var me = await _client.GetMe(cancellationToken);
         _botUsername = me.Username;
+        _botId = me.Id;
         _logger.LogInformation("Starting long polling for @{BotUsername}.", me.Username);
         var conflictAttempt = 0;
         while (!cancellationToken.IsCancellationRequested)
@@ -127,16 +129,18 @@ public sealed class TelegramBotService : IUpdateHandler
                 async (administratorId, sourceMessage, details, ct) =>
                 {
                     var notice = await botClient.SendMessage(administratorId, details, cancellationToken: ct);
-                    _handler.TrackRelayedMessage(administratorId, sourceMessage.From!.Id, notice.MessageId);
+                    if (_botId is long botId)
+                        await _handler.TrackRelayedMessageAsync(botId, administratorId, sourceMessage.From!.Id, notice.MessageId, ct);
                     var copied = await botClient.CopyMessage(administratorId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
-                    _handler.TrackRelayedMessage(administratorId, sourceMessage.From.Id, copied.Id);
+                    if (_botId is long copyBotId)
+                        await _handler.TrackRelayedMessageAsync(copyBotId, administratorId, sourceMessage.From!.Id, copied.Id, ct);
                 },
                 async (userId, sourceMessage, ct) =>
                 {
                     await botClient.SendMessage(userId, "💌 رد من المهندس محمد:", cancellationToken: ct);
                     await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
                 },
-                cancellationToken, _botUsername);
+                cancellationToken, _botUsername, _botId);
             Interlocked.Exchange(ref _lastSuccessfulUpdateTicks, DateTimeOffset.UtcNow.Ticks);
             return;
         }

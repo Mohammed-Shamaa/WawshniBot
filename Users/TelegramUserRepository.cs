@@ -42,7 +42,51 @@ public sealed class TelegramUserRepository(NeonDatabaseReadiness database)
         );
         CREATE INDEX IF NOT EXISTS ix_telegram_user_audit_occurred ON telegram_user_audit_log (occurred_at DESC);
         CREATE INDEX IF NOT EXISTS ix_telegram_user_audit_target ON telegram_user_audit_log (target_telegram_user_id, occurred_at DESC);
+        CREATE TABLE IF NOT EXISTS telegram_relay_replies (
+            bot_id BIGINT NOT NULL,
+            admin_chat_id BIGINT NOT NULL,
+            message_id INTEGER NOT NULL,
+            sender_id BIGINT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (bot_id, admin_chat_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_telegram_relay_replies_expires ON telegram_relay_replies (expires_at);
         """;
+
+    public async Task SaveRelayReplyAsync(long botId, long adminChatId, int messageId, long senderId, DateTimeOffset expiresAt,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            DELETE FROM telegram_relay_replies WHERE expires_at <= now();
+            INSERT INTO telegram_relay_replies (bot_id, admin_chat_id, message_id, sender_id, expires_at)
+            VALUES (@bot, @chat, @message, @sender, @expires)
+            ON CONFLICT (bot_id, admin_chat_id, message_id) DO NOTHING;
+            """;
+        await using var command = RequireDataSource().CreateCommand(sql);
+        command.Parameters.AddWithValue("bot", botId);
+        command.Parameters.AddWithValue("chat", adminChatId);
+        command.Parameters.AddWithValue("message", messageId);
+        command.Parameters.AddWithValue("sender", senderId);
+        command.Parameters.AddWithValue("expires", expiresAt);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<(long SenderId, DateTimeOffset ExpiresAt)?> FindRelayReplyAsync(long botId, long adminChatId,
+        int messageId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT sender_id, expires_at FROM telegram_relay_replies
+            WHERE bot_id = @bot AND admin_chat_id = @chat AND message_id = @message AND expires_at > now();
+            """;
+        await using var command = RequireDataSource().CreateCommand(sql);
+        command.Parameters.AddWithValue("bot", botId);
+        command.Parameters.AddWithValue("chat", adminChatId);
+        command.Parameters.AddWithValue("message", messageId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? (reader.GetInt64(0), reader.GetFieldValue<DateTimeOffset>(1))
+            : null;
+    }
 
     public async Task EnsureSchemaAsync(long administratorId, CancellationToken cancellationToken)
     {
