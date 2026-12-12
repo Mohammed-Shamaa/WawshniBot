@@ -53,13 +53,12 @@ public sealed class TelegramUserRepository(NeonDatabaseReadiness database)
         CREATE INDEX IF NOT EXISTS ix_telegram_relay_replies_expires ON telegram_relay_replies (expires_at);
         """;
 
-    public async Task SaveRelayReplyAsync(long botId, long adminChatId, int messageId, long senderId, DateTimeOffset expiresAt,
+    public async Task SaveRelayReplyAsync(long botId, long adminChatId, int messageId, long senderId,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            DELETE FROM telegram_relay_replies WHERE expires_at <= now();
             INSERT INTO telegram_relay_replies (bot_id, admin_chat_id, message_id, sender_id, expires_at)
-            VALUES (@bot, @chat, @message, @sender, @expires)
+            VALUES (@bot, @chat, @message, @sender, 'infinity')
             ON CONFLICT (bot_id, admin_chat_id, message_id) DO NOTHING;
             """;
         await using var command = RequireDataSource().CreateCommand(sql);
@@ -67,25 +66,21 @@ public sealed class TelegramUserRepository(NeonDatabaseReadiness database)
         command.Parameters.AddWithValue("chat", adminChatId);
         command.Parameters.AddWithValue("message", messageId);
         command.Parameters.AddWithValue("sender", senderId);
-        command.Parameters.AddWithValue("expires", expiresAt);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<(long SenderId, DateTimeOffset ExpiresAt)?> FindRelayReplyAsync(long botId, long adminChatId,
+    public async Task<long?> FindRelayReplyAsync(long botId, long adminChatId,
         int messageId, CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT sender_id, expires_at FROM telegram_relay_replies
-            WHERE bot_id = @bot AND admin_chat_id = @chat AND message_id = @message AND expires_at > now();
+            SELECT sender_id FROM telegram_relay_replies
+            WHERE bot_id = @bot AND admin_chat_id = @chat AND message_id = @message;
             """;
         await using var command = RequireDataSource().CreateCommand(sql);
         command.Parameters.AddWithValue("bot", botId);
         command.Parameters.AddWithValue("chat", adminChatId);
         command.Parameters.AddWithValue("message", messageId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? (reader.GetInt64(0), reader.GetFieldValue<DateTimeOffset>(1))
-            : null;
+        return await command.ExecuteScalarAsync(cancellationToken) is long senderId ? senderId : null;
     }
 
     public async Task EnsureSchemaAsync(long administratorId, CancellationToken cancellationToken)

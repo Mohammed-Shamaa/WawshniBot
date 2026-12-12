@@ -98,6 +98,12 @@ public sealed class TelegramBotService : IUpdateHandler
     }
     public async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
     {
+        async Task RelayReplyAsync(long userId, Message sourceMessage, CancellationToken ct)
+        {
+            await botClient.SendMessage(userId, "💌 رد من المهندس محمد:", cancellationToken: ct);
+            await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
+        }
+
         if (update.Message is { } message)
         {
             await _handler.HandleAsync(message,
@@ -135,11 +141,7 @@ public sealed class TelegramBotService : IUpdateHandler
                     if (_botId is long copyBotId)
                         await _handler.TrackRelayedMessageAsync(copyBotId, administratorId, sourceMessage.From!.Id, copied.Id, ct);
                 },
-                async (userId, sourceMessage, ct) =>
-                {
-                    await botClient.SendMessage(userId, "💌 رد من المهندس محمد:", cancellationToken: ct);
-                    await botClient.CopyMessage(userId, sourceMessage.Chat.Id, sourceMessage.MessageId, cancellationToken: ct);
-                },
+                RelayReplyAsync,
                 cancellationToken, _botUsername, _botId);
             Interlocked.Exchange(ref _lastSuccessfulUpdateTicks, DateTimeOffset.UtcNow.Ticks);
             return;
@@ -157,7 +159,7 @@ public sealed class TelegramBotService : IUpdateHandler
                         new[] { InlineKeyboardButton.WithCallbackData(choice.Text, choice.CallbackData) })), cancellationToken: ct),
                 async (chatId, stream, name, ct) =>
                     await botClient.SendDocument(chatId, InputFile.FromStream(stream, name), cancellationToken: ct),
-                cancellationToken);
+                cancellationToken, RelayReplyAsync);
             Interlocked.Exchange(ref _lastSuccessfulUpdateTicks, DateTimeOffset.UtcNow.Ticks);
         }
     }

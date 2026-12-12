@@ -33,9 +33,11 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
+    private const string RelayReplyHint = "للرد: اختار Reply على هاي الرسالة واكتب ردّك.";
     private readonly ConcurrentDictionary<(long BotId, long AdminChatId, int MessageId), RelayedMessageRecipient> _relayedMessages = new();
     private readonly ConcurrentDictionary<long, AdminReplyFlow> _adminReplyFlows = new();
     private readonly ConcurrentDictionary<long, RelayedMessageRecipient> _lastRelayedRecipients = new();
+    private readonly ConcurrentDictionary<long, LegacyReplyConfirmation> _legacyReplies = new();
 
     public async Task TrackRelayedMessageAsync(long botId, long administratorId, long senderId, int administratorMessageId,
         CancellationToken cancellationToken)
@@ -51,7 +53,7 @@ public sealed class MessageHandler(
         }
         try
         {
-            await users.SaveRelayReplyAsync(botId, administratorId, administratorMessageId, senderId, recipient.ExpiresAt, cancellationToken);
+            await users.SaveRelayReplyAsync(botId, administratorId, administratorMessageId, senderId, cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -123,7 +125,21 @@ public sealed class MessageHandler(
                 }
                 if (replied.Text?.StartsWith(RelayNoticeHeader, StringComparison.Ordinal) == true)
                 {
-                    await SafeReply(message.Chat.Id, "الرد المباشر مش متاح لهاي الرسالة القديمة. إذا فيها أمر /reply استخدمه، أو اعمل Reply على رسالة جديدة من نفس الشخص.", reply, cancellationToken);
+                    var legacyId = ReadLegacyRelayRecipient(replied.Text);
+                    var sender = legacyId is long senderId
+                        ? await users.GetByTelegramIdAsync(senderId, cancellationToken) : null;
+                    if (sender is null || !await authorization.IsApprovedAsync(sender.TelegramUserId, cancellationToken))
+                    {
+                        await SafeReply(message.Chat.Id, "ما قدرت أتحقق من المستلم لهاي الرسالة.", reply, cancellationToken);
+                        return;
+                    }
+                    var name = string.Join(" ", new[] { sender.FirstName, sender.LastName }.Where(part => !string.IsNullOrWhiteSpace(part)));
+                    if (string.IsNullOrWhiteSpace(name)) name = sender.Username ?? "المستخدم";
+                    var pending = new LegacyReplyConfirmation(Guid.NewGuid(), currentBot, replied.MessageId,
+                        sender.TelegramUserId, message, DateTimeOffset.UtcNow.AddMinutes(10));
+                    _legacyReplies[userId] = pending;
+                    await coursePicker(message.Chat.Id, $"هاي رسالة قديمة. أكّد إنك بدك تبعت ردّك إلى {name} ({sender.TelegramUserId}).",
+                        [("إرسال الرد", $"legacyreply:send:{pending.Id:N}"), ("إلغاء", $"legacyreply:cancel:{pending.Id:N}")], cancellationToken);
                     return;
                 }
             }
@@ -304,7 +320,7 @@ public sealed class MessageHandler(
                 var profileLink = string.IsNullOrWhiteSpace(message.From.Username)
                     ? $"tg://user?id={userId}"
                     : $"https://t.me/{message.From.Username}";
-                var details = $"{RelayNoticeHeader}\n📦 النوع: {RelayContentTypeArabic(relayFlow.ContentType.Value)}\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\nللرد: اختار Reply على هاي الرسالة واكتب ردّك.";
+                var details = $"{RelayNoticeHeader}\n📦 النوع: {RelayContentTypeArabic(relayFlow.ContentType.Value)}\n👤 المرسل: {senderName}\n🔹 Username: {username}\n🆔 Telegram ID: {userId}\n🔗 محادثة المرسل: {profileLink}\n\n{RelayReplyHint}";
                 await relayMessageToAdmin(recipientId, message, details, cancellationToken);
                 relayDelivered = true;
                 var recipient = new RelayedMessageRecipient(recipientId, userId, DateTimeOffset.UtcNow.AddDays(7));
@@ -752,7 +768,8 @@ public sealed class MessageHandler(
         Func<long, int, string, CancellationToken, Task> edit,
         Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> coursePicker,
         Func<long, Stream, string, CancellationToken, Task> sendDocument,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<long, Message, CancellationToken, Task>? relayMessageToUser = null)
     {
         var answered = false;
         try
@@ -813,6 +830,33 @@ public sealed class MessageHandler(
                 return;
             }
             var parts = callback.Data.Split(':', 3);
+            if (parts.Length == 3 && parts[0] == "legacyreply")
+            {
+                var adminId = callback.From.Id;
+                if (relayMessageToUser is null || callback.Message.Chat.Type != ChatType.Private || callback.Message.Chat.Id != adminId
+                    || !Guid.TryParseExact(parts[2], "N", out var confirmationId)
+                    || !_legacyReplies.TryGetValue(adminId, out var pending) || pending.Id != confirmationId
+                    || (parts[1] != "send" && parts[1] != "cancel")
+                    || !_legacyReplies.TryRemove(new KeyValuePair<long, LegacyReplyConfirmation>(adminId, pending))
+                    || pending.ExpiresAt <= DateTimeOffset.UtcNow)
+                {
+                    await answer(callback.Id, "انتهت مهلة التأكيد. اعمل Reply من جديد.", cancellationToken);
+                    answered = true;
+                    return;
+                }
+                await answer(callback.Id, parts[1] == "send" ? "جارٍ إرسال الرد..." : "تم الإلغاء.", cancellationToken);
+                answered = true;
+                if (parts[1] == "cancel") return;
+                if (!await authorization.IsApprovedAsync(pending.SenderId, cancellationToken))
+                {
+                    await SafeReply(adminId, "المستلم لم يعد معتمداً.", reply, cancellationToken);
+                    return;
+                }
+                await TrackRelayedMessageAsync(pending.BotId, adminId, pending.SenderId, pending.RelayMessageId, cancellationToken);
+                await DeliverAdminReplyAsync(adminId, new RelayedMessageRecipient(adminId, pending.SenderId, DateTimeOffset.MaxValue),
+                    pending.Reply, relayMessageToUser, reply, cancellationToken);
+                return;
+            }
             if (parts.Length != 3 || parts[0] != "reg" || !Guid.TryParse(parts[2], out var requestId) ||
                 (parts[1] != "approve" && parts[1] != "reject"))
             {
@@ -1077,7 +1121,18 @@ public sealed class MessageHandler(
             && recipient.ExpiresAt > DateTimeOffset.UtcNow)
             return recipient;
         var saved = await users.FindRelayReplyAsync(botId, administratorId, administratorMessageId, cancellationToken);
-        return saved is { } route ? new RelayedMessageRecipient(administratorId, route.SenderId, route.ExpiresAt) : null;
+        return saved is long senderId ? new RelayedMessageRecipient(administratorId, senderId, DateTimeOffset.MaxValue) : null;
+    }
+
+    internal static long? ReadLegacyRelayRecipient(string text)
+    {
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        const string idPrefix = "🆔 Telegram ID: ";
+        if (lines.Length != 8 || lines[0] != RelayNoticeHeader || !lines[4].StartsWith(idPrefix, StringComparison.Ordinal)
+            || !long.TryParse(lines[4].AsSpan(idPrefix.Length), out var senderId) || senderId <= 0
+            || (lines[7] != RelayReplyHint && lines[7] != $"للرد عليه: /reply {senderId} نص الرسالة"))
+            return null;
+        return senderId;
     }
 
     private async Task DeliverAdminReplyAsync(long administratorId, RelayedMessageRecipient recipient, Message message,
@@ -1812,5 +1867,6 @@ public sealed class MessageHandler(
     private enum MessageRelayContentType { Text, File, Video, Voice, Photo }
     private sealed record MessageRelayFlow(Guid RequestId, MessageRelayContentType? ContentType, DateTimeOffset ExpiresAt);
     private sealed record RelayedMessageRecipient(long AdministratorId, long TelegramUserId, DateTimeOffset ExpiresAt);
+    private sealed record LegacyReplyConfirmation(Guid Id, long BotId, int RelayMessageId, long SenderId, Message Reply, DateTimeOffset ExpiresAt);
     private sealed record AdminReplyFlow(RelayedMessageRecipient Recipient, DateTimeOffset ExpiresAt);
 }
