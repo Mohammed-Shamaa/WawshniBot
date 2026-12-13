@@ -24,8 +24,59 @@ public sealed class MoodleAssignmentUploadTests
                 <button>{delete}</button>
             </div>
             """);
-        Assert.Equal(1, await MoodleBrowserService.SubmissionFileAction(page, ".fp-file-download", "Download|التنزيل|تنزيل").CountAsync());
-        Assert.Equal(1, await MoodleBrowserService.SubmissionFileAction(page, ".fp-file-delete", "Delete|حذف").CountAsync());
+        await page.EvaluateAsync("""
+            () => {
+                const [download, remove] = document.querySelectorAll('[role=dialog] button');
+                download.onclick = () => {
+                    const a = document.createElement('a');
+                    a.download = 'sample.txt';
+                    a.href = URL.createObjectURL(new Blob(['fixture']));
+                    a.click();
+                };
+                remove.onclick = () => document.querySelector('[role=dialog]').remove();
+            }
+            """);
+        var received = await page.RunAndWaitForDownloadAsync(() =>
+            MoodleBrowserService.SubmissionFileAction(page, ".fp-file-download", "Download|التنزيل|تنزيل").ClickAsync());
+        Assert.Equal("sample.txt", received.SuggestedFilename);
+        Assert.Equal("fixture", await File.ReadAllTextAsync((await received.PathAsync())!));
+        await MoodleBrowserService.SubmissionFileAction(page, ".fp-file-delete", "Delete|حذف").ClickAsync();
+        Assert.Equal(0, await page.GetByRole(AriaRole.Dialog).CountAsync());
+        Assert.Equal(1, await page.GetByText(delete, new() { Exact = true }).CountAsync());
+    }
+
+    [Theory]
+    [InlineData("assign", "الصفحة التالية")]
+    [InlineData("quiz", "Next page")]
+    public async Task Reads_activity_overview_and_ignores_disabled_next_page(string module, string next)
+    {
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new()
+        {
+            Channel = Environment.GetEnvironmentVariable("MOODLE_TEST_BROWSER_CHANNEL")
+        });
+        var page = await browser.NewPageAsync();
+        await page.RouteAsync("**/course/overview.php*", route => route.FulfillAsync(new()
+        {
+            ContentType = "text/html; charset=utf-8",
+            Body = $"""
+                <div id="course-overview-page">
+                  <button aria-controls="{module}_overview" aria-expanded="false"
+                    onclick="document.querySelector('section').hidden=false;document.querySelector('i').remove()">+</button>
+                  <section hidden id="{module}_overview"><i data-region="loading-icon-container"></i>
+                    <a href="/mod/{module}/view.php?id=55">Activity</a></section>
+                </div>
+                <nav><li class="disabled"><a href="#" aria-label="{next}">Next</a></li></nav>
+                """
+        }));
+        await page.GotoAsync("https://moodle.example/course/overview.php?id=3");
+        Assert.Null(await MoodleBrowserService.PrepareActivityOverviewAsync(page, 4, module));
+        Assert.True(await MoodleBrowserService.PrepareActivityOverviewAsync(page, 3, module == "quiz" ? "assign" : "quiz"));
+        Assert.False(await MoodleBrowserService.PrepareActivityOverviewAsync(page, 3, module));
+        Assert.True(await page.GetByText("Activity").IsVisibleAsync());
+        Assert.Equal(0, await page.Locator(MoodleBrowserService.CourseNextSelector).CountAsync());
+        await page.Locator("li").EvaluateAsync("e => e.classList.remove('disabled')");
+        Assert.Equal(1, await page.Locator(MoodleBrowserService.CourseNextSelector).CountAsync());
     }
 
     [Theory]

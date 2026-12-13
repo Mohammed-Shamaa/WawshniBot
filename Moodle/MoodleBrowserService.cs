@@ -316,20 +316,22 @@ public sealed class MoodleBrowserService(
                 if (response?.Status is >= 400) { failedCourses++; continue; }
                 var links = await ReadVisibleQuizLinksAsync(page);
                 var indexUrl = new Uri(options.Value.BaseUrl, $"mod/quiz/index.php?id={course.Id}");
+                var indexComplete = false;
                 try
                 {
-                    var indexResponse = await page.GotoAsync(indexUrl.ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 15_000 });
-                    if (IsUniversityHost(page.Url) && !page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase) && indexResponse?.Status < 400)
-                        links = links.Concat(await ReadVisibleQuizLinksAsync(page, false)).ToArray();
+                    var index = await ReadActivityIndexAsync(page, indexUrl, course.Id, "quiz", cancellationToken);
+                    if (index == null)
+                        return new(MoodleQuizResultKind.Expired, MoodleQuizExtractor.Deduplicate(quizzes), courses.Length, inspected, empty, failedCourses, inspectedPages, failedPages);
+                    links = links.Concat(index.Links).ToArray();
+                    indexComplete = !index.Truncated && (index.Recognized || links.Length > 0);
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 { logger.LogInformation("Moodle quiz index unavailable for course {CourseId} ({ExceptionType}); using course-page quiz links.", course.Id, exception.GetType().Name); }
                 links = links.GroupBy(link => link.Href, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
+                if (!indexComplete) failedCourses++;
                 if (links.Length == 0)
                 {
-                    var body = await page.Locator("body").InnerTextAsync();
-                    if (body.Contains("no quizzes", StringComparison.OrdinalIgnoreCase) || body.Contains("لا توجد اختبارات", StringComparison.OrdinalIgnoreCase) || body.Contains("لا توجد امتحانات", StringComparison.OrdinalIgnoreCase)) { inspected++; empty++; }
-                    else failedCourses++;
+                    if (indexComplete) { inspected++; empty++; }
                     continue;
                 }
                 inspected++;
@@ -897,7 +899,33 @@ public sealed class MoodleBrowserService(
         finally { gate.Release(); }
     }
 
-    private async Task<MoodleAssignmentCourseListResult> ReadAssignmentCoursesOnPageAsync(IPage page, CancellationToken cancellationToken)
+    internal const string CourseNextSelector =
+        ":is(.pagination a[rel=next], a[data-control=next], nav a[aria-label*='next' i], " +
+        "nav a[aria-label*='التالي'], a[aria-label='Next page'], a[aria-label='الصفحة التالية'])" +
+        ":not(.disabled, [disabled], [aria-disabled=true], .disabled *, [aria-disabled=true] *)";
+    private const string CoursePageKeyScript = "els => [...new Set(els.map(a => a.href))].sort().join('|')";
+    private const string CoursePageChangedScript =
+        "old => { const links = [...document.querySelectorAll(\"a[href*='course/view.php']\")].filter(a => a.getClientRects().length && getComputedStyle(a).visibility !== 'hidden'); " +
+        "return links.length > 0 && (" + CoursePageKeyScript + ")(links) !== old; }";
+
+    internal static async Task<bool?> PrepareActivityOverviewAsync(IPage page, int courseId, string module)
+    {
+        var uri = new Uri(page.Url);
+        if (!uri.AbsolutePath.EndsWith("/course/overview.php", StringComparison.OrdinalIgnoreCase) ||
+            System.Web.HttpUtility.ParseQueryString(uri.Query)["id"] != courseId.ToString())
+            return null;
+        var overview = page.Locator("#course-overview-page");
+        if (await overview.CountAsync() != 1) return null;
+        var section = overview.Locator($"#{module}_overview");
+        if (await section.CountAsync() == 0) return true;
+        var toggle = overview.Locator($"[aria-controls='{module}_overview'][aria-expanded=false]");
+        if (await toggle.CountAsync() > 0) await toggle.First.ClickAsync();
+        await section.Locator("[data-region='loading-icon-container']").WaitForAsync(
+            new() { State = WaitForSelectorState.Detached, Timeout = 15_000 });
+        return false;
+    }
+
+    private async Task<MoodleAssignmentCourseListResult> ReadAssignmentCoursesOnPageAsync(IPage page, CancellationToken cancellationToken, int? selectedCourseId = null)
     {
         var target = MoodleCoursePageUrl.FromBaseUrl(options.Value.BaseUrl);
         var response = await page.GotoAsync(target.ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 25_000 });
@@ -913,12 +941,6 @@ public sealed class MoodleBrowserService(
         for (var pageNumber = 0; pageNumber < 50; pageNumber++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!visited.Add(current.AbsoluteUri))
-            {
-                incomplete = true;
-                incompleteReason = "pagination repeated a previously visited URL";
-                break;
-            }
             var anchors = page.Locator("a[href*='course/view.php']").Visible;
             if (pageNumber == 0)
             {
@@ -932,7 +954,19 @@ public sealed class MoodleBrowserService(
             }
             var pageLinks = await anchors.EvaluateAllAsync<CourseLink[]>("els => els.map(a => ({ href: a.href, name: (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').trim() })).filter(x => x.href)");
             foundLinks.AddRange(pageLinks);
-            var nextLink = page.Locator(".pagination a[rel='next'], nav[aria-label*='pagination' i] a[aria-label*='next' i], nav[aria-label*='التصفح'] a[aria-label*='التالي'], a[aria-label='Next page'], a[aria-label='الصفحة التالية']");
+            if (selectedCourseId.HasValue && MoodleCourseDomExtractor.NormalizeLinks(
+                    pageLinks.Select(c => new MoodleCourseLink(c.Name, c.Href)), options.Value.BaseUrl)
+                .Any(c => System.Web.HttpUtility.ParseQueryString(new Uri(c.Href).Query)["id"] == selectedCourseId.Value.ToString()))
+                break;
+
+            var pageKey = await anchors.EvaluateAllAsync<string>(CoursePageKeyScript);
+            if (!visited.Add(pageKey))
+            {
+                incomplete = true;
+                incompleteReason = "course paginator returned the same courses";
+                break;
+            }
+            var nextLink = page.Locator(CourseNextSelector).Visible;
             if (await nextLink.CountAsync() == 0) break;
             if (pageNumber == 49)
             {
@@ -941,11 +975,29 @@ public sealed class MoodleBrowserService(
                 break;
             }
             var href = await nextLink.First.GetAttributeAsync("href");
-            if (!Uri.TryCreate(current, href, out var nextUri) || !IsUniversityHost(nextUri.ToString()))
+            if (!Uri.TryCreate(current, href ?? "#", out var nextUri) || !IsUniversityHost(nextUri.ToString()))
             {
                 incomplete = true;
                 incompleteReason = "next-page link was invalid or outside the Moodle host";
                 break;
+            }
+            if (nextUri.GetLeftPart(UriPartial.Query) == current.GetLeftPart(UriPartial.Query))
+            {
+                try
+                {
+                    await nextLink.First.ClickAsync(new() { Timeout = 8_000 });
+                    await page.WaitForFunctionAsync(CoursePageChangedScript, pageKey, new() { Timeout = 12_000 });
+                }
+                catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+                {
+                    incomplete = true;
+                    incompleteReason = "course paginator did not load another page";
+                    break;
+                }
+                if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase))
+                    return new(MoodleAssignmentsResultKind.Expired, []);
+                current = new Uri(page.Url);
+                continue;
             }
             current = nextUri;
             var pageResponse = await page.GotoAsync(current.ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 20_000 });
@@ -971,100 +1023,16 @@ public sealed class MoodleBrowserService(
 
     private async Task<MoodleAssignmentsResult> ReadAssignmentsOnPageAsync(IPage page, CancellationToken cancellationToken, int? selectedCourseId = null)
     {
-        var target = MoodleCoursePageUrl.FromBaseUrl(options.Value.BaseUrl);
-        var response = await page.GotoAsync(target.ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 25_000 });
-        logger.LogInformation("Moodle assignments stage {Stage}: final URL {FinalUrl}; page title {PageTitle}; HTTP status {StatusCode}.",
-            "course-list-navigation", SafeUrl(page.Url), await page.TitleAsync(), response?.Status.ToString() ?? "unavailable");
-        if (!IsUniversityHost(page.Url)) return new(MoodleAssignmentsResultKind.Unavailable, []);
-        if (page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase)) return new(MoodleAssignmentsResultKind.Expired, []);
-        if (response?.Status is >= 400) return new(MoodleAssignmentsResultKind.Unavailable, []);
-
-        var courses = new List<CourseLink>();
-        var coursePages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var coursePageUrl = new Uri(page.Url);
-        var coursePaginationTruncated = false;
-        var coursePaginationFailed = false;
-        for (var pageNumber = 0; pageNumber < 50; pageNumber++)
-        {
-            if (!coursePages.Add(coursePageUrl.AbsoluteUri))
-            {
-                coursePaginationFailed = true;
-                logger.LogWarning("Moodle course list pagination repeated a page URL; retaining courses already discovered.");
-                break;
-            }
-            var courseAnchors = page.Locator("a[href*='course/view.php']").Visible;
-            if (pageNumber == 0)
-            {
-                try { await courseAnchors.First.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 12_000 }); }
-                catch (TimeoutException)
-                {
-                    logger.LogWarning("Moodle course list showed no visible course link within 12 seconds; final URL {FinalUrl}; page title {PageTitle}. Inspecting the DOM before deciding the result.",
-                        SafeUrl(page.Url), await page.TitleAsync());
-                }
-                catch (PlaywrightException) { /* Log the observed counts below; absence alone does not mean no enrollment. */ }
-            }
-            var pageCourses = await courseAnchors.EvaluateAllAsync<CourseLink[]>("els => els.map(a => ({ href: a.href, name: (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').trim() })).filter(x => x.href)");
-            courses.AddRange(pageCourses);
-            if (pageNumber == 0)
-                logger.LogInformation("Moodle assignments stage {Stage}: visible course links {VisibleCourseLinkCount}; page {PageNumber}.", "course-link-discovery", pageCourses.Length, pageNumber + 1);
-            if (selectedCourseId.HasValue && pageCourses.Any(course =>
-                    Uri.TryCreate(course.Href, UriKind.Absolute, out var courseUri)
-                    && int.TryParse(System.Web.HttpUtility.ParseQueryString(courseUri.Query)["id"], out var discoveredId)
-                    && discoveredId == selectedCourseId.Value))
-            {
-                logger.LogInformation("Selected Moodle course was found on course-list page {PageNumber}; stopping pagination after validating enrollment.", pageNumber + 1);
-                break;
-            }
-            var nextLink = page.Locator(".pagination a[rel='next'], nav[aria-label*='pagination' i] a[aria-label*='next' i], nav[aria-label*='التصفح'] a[aria-label*='التالي'], a[aria-label='Next page'], a[aria-label='الصفحة التالية']");
-            if (await nextLink.CountAsync() == 0) break;
-            if (pageNumber == 49) { coursePaginationTruncated = true; break; }
-            var nextHref = await nextLink.First.GetAttributeAsync("href");
-            if (!Uri.TryCreate(coursePageUrl, nextHref, out var nextUri) || !IsUniversityHost(nextUri.ToString()))
-            {
-                coursePaginationFailed = true;
-                logger.LogWarning("Moodle course list pagination link was invalid; retaining courses already discovered.");
-                break;
-            }
-            coursePageUrl = nextUri;
-            IResponse? coursePageResponse;
-            try { coursePageResponse = await page.GotoAsync(coursePageUrl.ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 20_000 }); }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                coursePaginationFailed = true;
-                logger.LogWarning("Moodle course list pagination failed ({ExceptionType}); retaining courses already discovered.", exception.GetType().Name);
-                break;
-            }
-            if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase)) return new(MoodleAssignmentsResultKind.Expired, []);
-            if (coursePageResponse?.Status is >= 400)
-            {
-                coursePaginationFailed = true;
-                logger.LogWarning("Moodle course list pagination returned HTTP {StatusCode}; retaining courses already discovered.", coursePageResponse.Status);
-                break;
-            }
-        }
-        var allDiscoveredCourses = MoodleCourseDomExtractor.NormalizeLinks(
-            courses.Select(c => new MoodleCourseLink(c.Name, c.Href)), options.Value.BaseUrl);
-        logger.LogInformation("Moodle assignments stage {Stage}: unique enrolled courses {CourseCount} from {CourseLinkCount} links.",
-            "course-link-normalization", allDiscoveredCourses.Count, courses.Count);
-        var distinctCourses = selectedCourseId.HasValue
-            ? allDiscoveredCourses.Where(course => int.TryParse(System.Web.HttpUtility.ParseQueryString(new Uri(course.Href).Query)["id"], out var id) && id == selectedCourseId.Value).ToList()
-            : allDiscoveredCourses.ToList();
-        if (selectedCourseId.HasValue && distinctCourses.Count == 0)
-        {
-            logger.LogWarning("Selected Moodle course {CourseId} is not in the current user's enrolled course list.", selectedCourseId.Value);
-            return new(MoodleAssignmentsResultKind.ExtractionFailed, []);
-        }
+        var courseResult = await ReadAssignmentCoursesOnPageAsync(page, cancellationToken, selectedCourseId);
+        if (courseResult.Kind is not (MoodleAssignmentsResultKind.Success or MoodleAssignmentsResultKind.Partial))
+            return new(courseResult.Kind, []);
+        var distinctCourses = courseResult.Courses.Where(c => selectedCourseId == null || c.Id == selectedCourseId).ToList();
         if (distinctCourses.Count == 0)
-        {
-            logger.LogWarning("Moodle assignments stage {Stage}: no course URLs passed validation; final URL {FinalUrl}; page title {PageTitle}.",
-                "course-link-normalization", SafeUrl(page.Url), await page.TitleAsync());
-            if (await HasExplicitEmptyCourseMessageAsync(page))
-                return new(MoodleAssignmentsResultKind.Success, []);
-            return new(MoodleAssignmentsResultKind.ExtractionFailed, []);
-        }
+            return new(selectedCourseId.HasValue ? MoodleAssignmentsResultKind.ExtractionFailed : courseResult.Kind, []);
+        var courseListComplete = courseResult.Kind == MoodleAssignmentsResultKind.Success;
 
         var collected = new List<MoodleAssignment>();
-        var failures = coursePaginationTruncated || coursePaginationFailed ? 1 : 0;
+        var failures = courseListComplete ? 0 : 1;
         var recognizedCoursePages = 0;
         var coursesInspected = 0;
         var coursesWithoutAssignments = 0;
@@ -1073,7 +1041,6 @@ public sealed class MoodleBrowserService(
         var assignmentDetailsInspected = 0;
         var assignmentDetailsFailed = 0;
         var sessionExpiredDuringScan = false;
-        if (coursePaginationTruncated) logger.LogWarning("Moodle course pagination reached its safety limit; assignment results may be partial.");
         var courseOrdinal = 0;
         foreach (var course in distinctCourses)
         {
@@ -1083,9 +1050,7 @@ public sealed class MoodleBrowserService(
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var courseUri = new Uri(course.Href);
-                var courseId = System.Web.HttpUtility.ParseQueryString(courseUri.Query).Get("id");
-                if (!int.TryParse(courseId, out var id)) { failures++; coursesFailed++; logger.LogWarning("Moodle assignment stage {Stage}: could not read course id for course #{CourseOrdinal}.", "course-id", courseOrdinal); continue; }
+                var id = course.Id;
                 var indexUrl = new Uri(options.Value.BaseUrl, $"mod/assign/index.php?id={id}");
                 var courseActivityUrl = new Uri(options.Value.BaseUrl, $"course/view.php?id={id}");
                 stage = "course-page-navigation";
@@ -1117,7 +1082,7 @@ public sealed class MoodleBrowserService(
                     stage = "assignment-index-pagination";
                     logger.LogInformation("Moodle assignment stage {Stage}: checking the course assignment index for course #{CourseOrdinal}; URL {Url}.",
                         "assignment-index-navigation", courseOrdinal, SafeUrl(indexUrl.ToString()));
-                    var indexResult = await ReadAssignmentLinksAsync(page, indexUrl, cancellationToken);
+                    var indexResult = await ReadActivityIndexAsync(page, indexUrl, id, "assign", cancellationToken);
                     if (indexResult is null)
                     {
                         failures++;
@@ -1206,7 +1171,7 @@ public sealed class MoodleBrowserService(
 
         var assignments = MoodleAssignmentExtractor.Deduplicate(collected);
         var summary = new MoodleAssignmentRetrievalSummary(selectedCourseId.HasValue ? 1 : distinctCourses.Count,
-            selectedCourseId.HasValue || !coursePaginationTruncated && !coursePaginationFailed,
+            courseListComplete,
             coursesInspected, coursesWithoutAssignments, coursesFailed, assignmentsDiscovered, assignmentDetailsInspected, assignmentDetailsFailed);
         var result = MoodleAssignmentExtractor.CreateResult(assignments, failures, recognizedCoursePages > 0) with { Summary = summary };
         logger.LogInformation("Moodle assignment retrieval completed: result {ResultKind}; courses total {TotalCourses}, inspected {CoursesInspected}, empty {CoursesWithoutAssignments}, failed {CoursesFailed}; assignments discovered {AssignmentsDiscovered}, detail pages inspected {DetailsInspected}, failed {DetailsFailed}; extracted {ExtractedAssignmentCount}; other failures {FailureCount}.",
@@ -1234,7 +1199,7 @@ public sealed class MoodleBrowserService(
             .ToArray();
     }
 
-    private async Task<AssignmentIndexPageResult?> ReadAssignmentLinksAsync(IPage page, Uri firstPage, CancellationToken cancellationToken)
+    private async Task<AssignmentIndexPageResult?> ReadActivityIndexAsync(IPage page, Uri firstPage, int courseId, string module, CancellationToken cancellationToken)
     {
         var found = new List<AssignmentLink>();
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1247,30 +1212,37 @@ public sealed class MoodleBrowserService(
             next = null;
             if (!visited.Add(current.AbsoluteUri)) break;
             var response = await page.GotoAsync(current.ToString(), new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 20_000 });
-            logger.LogInformation("Moodle assignment index page loaded; HTTP status {StatusCode}; pagination page {PageNumber}.", response?.Status.ToString() ?? "unavailable", pageNumber + 1);
+            logger.LogInformation("Moodle {Module} index loaded for course {CourseId}; HTTP status {StatusCode}; page {PageNumber}.", module, courseId, response?.Status, pageNumber + 1);
             if (!IsUniversityHost(page.Url) || page.Url.Contains("/login/", StringComparison.OrdinalIgnoreCase)) return null;
             if (response?.Status is >= 400) throw new InvalidOperationException("Moodle assignment index returned an unsuccessful HTTP status.");
-            await page.Locator("a[href*='/mod/assign/view.php?id='], .generaltable, [data-region='assignments'], .activity-list").First.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 7_000 }).ContinueOnTimeout();
-            var pageLinks = await ReadVisibleAssignmentLinksAsync(page, waitForVisible: false);
+            var overviewEmpty = await PrepareActivityOverviewAsync(page, courseId, module);
+            if (overviewEmpty == true) { recognized = true; break; }
+            var scope = overviewEmpty == false ? $"#course-overview-page #{module}_overview" : "body";
+            var index = page.Locator(scope);
+            var activityLinks = index.Locator($"a[href*='/mod/{module}/view.php?id=']").Visible;
+            var pageLinks = await activityLinks.EvaluateAllAsync<AssignmentLink[]>(
+                "els => els.map(a => ({ href: a.href.split('#')[0], title: (a.innerText || a.title || a.getAttribute('aria-label') || '').trim() }))");
             found.AddRange(pageLinks);
-            var hasAssignmentTable = await page.Locator(".generaltable, [data-region='assignments'], .activity-list").CountAsync() > 0;
-            var hasEmptyMessage = await HasExplicitEmptyAssignmentMessageAsync(page);
-            recognized |= pageLinks.Length > 0 || hasAssignmentTable || hasEmptyMessage;
-            var nextLink = page.Locator(".pagination a[rel='next'], nav[aria-label*='pagination' i] a[aria-label*='next' i], nav[aria-label*='التصفح'] a[aria-label*='التالي'], a[aria-label='Next page'], a[aria-label='الصفحة التالية']");
-            var nextHref = await nextLink.CountAsync() > 0 ? await nextLink.First.GetAttributeAsync("href") : null;
-            if (!string.IsNullOrWhiteSpace(nextHref) && Uri.TryCreate(current, nextHref, out var nextUri) && IsUniversityHost(nextUri.ToString())) next = nextUri;
+            var body = await index.InnerTextAsync();
+            var emptyMessage = module == "assign" ? HasExplicitEmptyAssignmentMessage(body)
+                : body.Contains("no quizzes", StringComparison.OrdinalIgnoreCase) || body.Contains("لا توجد اختبارات") || body.Contains("لا توجد امتحانات");
+            recognized |= pageLinks.Length > 0 || emptyMessage ||
+                (overviewEmpty == null && new Uri(page.Url).AbsolutePath == firstPage.AbsolutePath &&
+                    await index.Locator(".generaltable").CountAsync() > 0);
+            var pager = index.Locator(CourseNextSelector).Visible;
+            if (await pager.CountAsync() == 0) break;
+            var href = await pager.First.GetAttributeAsync("href");
+            if (string.IsNullOrWhiteSpace(href) || !Uri.TryCreate(new Uri(page.Url), href, out next) ||
+                !IsUniversityHost(next.ToString()) || visited.Contains(next.AbsoluteUri))
+                return new(found.ToArray(), true, recognized);
         }
         var truncated = next is not null;
-        if (truncated) logger.LogWarning("Moodle assignment index pagination reached its safety limit; collected records may be partial.");
-        var links = MoodleAssignmentExtractor.NormalizeLinks(
-                found.Select(link => new MoodleAssignmentLink(link.Href, link.Title)), options.Value.BaseUrl)
-            .Select(link => new AssignmentLink { Href = link.Href, Title = link.Title }).ToArray();
+        var links = found.ToArray();
         return new AssignmentIndexPageResult(links, truncated, recognized);
     }
 
-    private static async Task<bool> HasExplicitEmptyAssignmentMessageAsync(IPage page)
+    private static bool HasExplicitEmptyAssignmentMessage(string body)
     {
-        var body = await page.Locator("body").InnerTextAsync();
         return body.Contains("no assignments", StringComparison.OrdinalIgnoreCase)
             || body.Contains("no activities", StringComparison.OrdinalIgnoreCase)
             || body.Contains("there are no assignments", StringComparison.OrdinalIgnoreCase)
