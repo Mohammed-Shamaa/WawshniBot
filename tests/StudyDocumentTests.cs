@@ -14,8 +14,13 @@ public class StudyDocumentTests
     {
         using var stream = new MemoryStream();
         using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
-        using (var writer = new StreamWriter(zip.CreateEntry("word/document.xml").Open()))
+        {
+            using (var media = zip.CreateEntry("word/media/image.png", CompressionLevel.NoCompression).Open())
+                media.Write(new byte[8 * 1024 * 1024]);
+            using var writer = new StreamWriter(zip.CreateEntry("word/document.xml").Open());
             writer.Write("""<w:document xmlns:w="urn:word"><w:body><w:p><w:r><w:t>الفصل </w:t></w:r><w:r><w:t>الأول</w:t></w:r></w:p><w:p><w:t>المقدمة</w:t></w:p></w:body></w:document>""");
+        }
+        Assert.True(stream.Length > 8 * 1024 * 1024);
         Assert.Equal("الفصل الأول" + Environment.NewLine + "المقدمة", StudyDocument.Read(stream.ToArray(), false).WordText);
         Assert.Throws<InvalidDataException>(() => StudyDocument.Read(stream.ToArray(), true));
     }

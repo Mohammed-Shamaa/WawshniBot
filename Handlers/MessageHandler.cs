@@ -313,7 +313,7 @@ public sealed class MessageHandler(
         if (command == "/help")
         {
             var help = registrationStatus == TelegramRegistrationStatus.Approved
-                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة للمهندس محمد قل «بدي أوصل رسالة لمحمد»، ثم اختار رسالة نصية أو صورة أو ملف أو فيديو أو فويس. بعد الإرسال تقدر تختار «أرسل رسالة أخرى» أو «إنهاء». " + ImageAnalysisHelp + " " + VoiceHelp + " ابعت PDF أو Word (.docx) حتى 8 ميغابايت للتلخيص، وبعدها اسألني عن أي جزئية فيه." + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
+                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة للمهندس محمد قل «بدي أوصل رسالة لمحمد»، ثم اختار رسالة نصية أو صورة أو ملف أو فيديو أو فويس. بعد الإرسال تقدر تختار «أرسل رسالة أخرى» أو «إنهاء». " + ImageAnalysisHelp + " " + VoiceHelp + " ابعت PDF حتى 8 ميغابايت أو Word (.docx) حتى 20 ميغابايت للتلخيص، وبعدها اسألني عن أي جزئية فيه." + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
                 : "يمكنك استخدام /my_access لمعرفة حالة طلبك. لإرسال طلب انضمام أو إعادة عرضه أرسل /start.";
             await SafeReply(message.Chat.Id, help, reply, cancellationToken);
             return;
@@ -427,14 +427,15 @@ public sealed class MessageHandler(
                 await SafeReply(message.Chat.Id, "لتحليل المستند ابعته بصيغة PDF أو Word (.docx). إذا عندك ملف .doc قديم احفظه بصيغة .docx.", reply, cancellationToken);
                 return;
             }
-            if (studyFile.FileSize > StudyDocument.MaxBytes)
+            var maxBytes = StudyDocument.MaxBytes(pdf);
+            if (studyFile.FileSize > maxBytes)
             {
-                await SafeReply(message.Chat.Id, "حد تحليل المستند 8 ميغابايت. ابعت الجزء اللي بدك تدرسه بملف أصغر.", reply, cancellationToken);
+                await SafeReply(message.Chat.Id, $"حد تحليل {(pdf ? "PDF" : "Word")} هو {maxBytes / (1024 * 1024)} ميغابايت. ابعت الجزء اللي بدك تدرسه بملف أصغر.", reply, cancellationToken);
                 return;
             }
             try
             {
-                var bytes = await downloadImage(studyFile.FileId, StudyDocument.MaxBytes, cancellationToken);
+                var bytes = await downloadImage(studyFile.FileId, maxBytes, cancellationToken);
                 var document = StudyDocument.Read(bytes, pdf);
                 var question = string.IsNullOrWhiteSpace(message.Caption)
                     ? "لخّص المستند بالعربية واذكر أهم أفكاره. ثم ادعني للسؤال عن جزئية محددة." : message.Caption.Trim();
