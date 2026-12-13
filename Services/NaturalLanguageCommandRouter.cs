@@ -23,6 +23,10 @@ public static partial class NaturalLanguageCommandRouter
         if (IsAskingAboutCommands(text)) return null;
         if (IsAskingForLearningHelp(text)) return null;
 
+        if (ContainsAny(text, "شو علي هالاسبوع", "شو علي هادا الاسبوع", "شو علي هذا الاسبوع",
+            "شو عندي هالاسبوع", "شو عليي هالاسبوع", "what's due this week", "what is due this week", "my week"))
+            return "/my_week";
+
         if (IsAssignmentSubmissionRequest(text)) return "/submit_assignment";
 
         if (ContainsAny(text, "كل الامتحانات", "جميع الامتحانات", "كل امتحانات", "جميع امتحانات", "كل الاختبارات", "جميع الاختبارات", "كل كويزات", "كل الكويزات", "كل امتحاناتي", "كل اختباراتي", "all exams", "all the exams", "all my exams", "all quizzes", "all my quizzes", "all tests"))

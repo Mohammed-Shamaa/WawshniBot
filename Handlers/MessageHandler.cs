@@ -30,6 +30,7 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, LinkFlow> _flows = new();
     private readonly ConcurrentDictionary<long, AssignmentCoursePicker> _assignmentCoursePickers = new();
     private readonly ConcurrentDictionary<long, AssignmentCoursePicker> _examCoursePickers = new();
+    private readonly ConcurrentDictionary<long, StudyView> _studyViews = new();
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
@@ -312,13 +313,14 @@ public sealed class MessageHandler(
         if (command == "/help")
         {
             var help = registrationStatus == TelegramRegistrationStatus.Approved
-                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة للمهندس محمد قل «بدي أوصل رسالة لمحمد»، ثم اختار رسالة نصية أو صورة أو ملف أو فيديو أو فويس. بعد الإرسال تقدر تختار «أرسل رسالة أخرى» أو «إنهاء». " + ImageAnalysisHelp + " " + VoiceHelp + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
+                ? "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n/my_access — حالة طلب الانضمام\n\nوتقدر تطلبها بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، «بدي أسلّم واجب»، أو «شو امتحاناتي؟». لإيصال رسالة للمهندس محمد قل «بدي أوصل رسالة لمحمد»، ثم اختار رسالة نصية أو صورة أو ملف أو فيديو أو فويس. بعد الإرسال تقدر تختار «أرسل رسالة أخرى» أو «إنهاء». " + ImageAnalysisHelp + " " + VoiceHelp + "\nللأسئلة العادية، اكتب أو أرسل سؤالك مباشرة. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل رسائلك إلى خدمة المساعد لتوليد الرد."
                 : "يمكنك استخدام /my_access لمعرفة حالة طلبك. لإرسال طلب انضمام أو إعادة عرضه أرسل /start.";
             await SafeReply(message.Chat.Id, help, reply, cancellationToken);
             return;
         }
         if (registrationStatus != TelegramRegistrationStatus.Approved)
         {
+            _studyViews.TryRemove(userId, out _);
             _flows.TryRemove(userId, out _);
             ClearAssignmentSubmissionFlow(userId);
             _messageRelayFlows.TryRemove(userId, out _);
@@ -494,6 +496,7 @@ public sealed class MessageHandler(
         }
         if (command == "/logout")
         {
+            _studyViews.TryRemove(userId, out _);
             _flows.TryRemove(message.From.Id, out _);
             ClearAssignmentSubmissionFlow(userId);
             try
@@ -634,7 +637,14 @@ public sealed class MessageHandler(
             case "/all_exams":
                 await SafeReply(message.Chat.Id, "⏳ جاري جلب الاختبارات من جميع مساقاتك في Moodle...", reply, cancellationToken);
                 var allExams = await moodleBrowser.GetQuizzesAsync(userId, null, cancellationToken);
-                response = MoodleQuizMessageFormatter.Format(allExams, moodleOptions.Value.TimeZoneId);
+                if (await authorization.IsApprovedAsync(userId, cancellationToken))
+                    await ShowStudyViewAsync(userId, message.Chat.Id, null, allExams, reply, coursePicker, cancellationToken);
+                return;
+            case "/my_week":
+                await SafeReply(message.Chat.Id, "⏳ جاري جلب الواجبات والاختبارات من جميع مساقاتك...", reply, cancellationToken);
+                var weekAssignments = await moodleBrowser.GetAssignmentsAsync(userId, cancellationToken);
+                var weekExams = await moodleBrowser.GetQuizzesAsync(userId, null, cancellationToken);
+                response = MoodleStudyPlanner.FormatWeek(weekAssignments, weekExams, DateTimeOffset.UtcNow, moodleOptions.Value.TimeZoneId);
                 break;
             case "/reset_chat":
                 await geminiChat.ResetAsync(userId, cancellationToken);
@@ -644,7 +654,7 @@ public sealed class MessageHandler(
                 response = "أهلاً بك في وشوشني. أرسل /link لربط حساب Moodle، أو /help لعرض الأوامر.";
                 break;
             case "/help":
-                response = "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n\nاكتب سؤالك مباشرة للمساعد. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل إلى خدمة المساعد.";
+                response = "الأوامر المتاحة:\n/link — ربط حساب Moodle\n/status — حالة الربط\n/my_courses — مساقاتي الفعلية\n/my_assignments — اختر مساقاً لعرض واجباته ومواعيده\n/submit_assignment — اختيار واجب ورفعه بعد تأكيدك\n/my_exams — اختر مساقاً لعرض اختباراته\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل الحساب وحذف الجلسة\n/cancel — إلغاء العملية الحالية\n\nاكتب سؤالك مباشرة للمساعد. لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل إلى خدمة المساعد.";
                 break;
             case "/upcoming": response = "أرسل /link أولاً؛ استرجاع المواعيد غير متاح بعد."; break;
             case "/latest": response = "أرسل /link أولاً؛ لا توجد مزامنة للمستجدات بعد."; break;
@@ -852,14 +862,19 @@ public sealed class MessageHandler(
                 answered = true;
                 return;
             }
+            if (callback.Data.StartsWith("study:", StringComparison.Ordinal))
+            {
+                await HandleStudyFilterAsync(callback, reply, answer, () => answered = true, cancellationToken);
+                return;
+            }
             if (callback.Data.StartsWith("course:", StringComparison.Ordinal))
             {
-                await HandleAssignmentCourseCallbackAsync(callback, reply, answer, edit, cancellationToken, () => answered = true);
+                await HandleAssignmentCourseCallbackAsync(callback, reply, answer, edit, coursePicker, cancellationToken, () => answered = true);
                 return;
             }
             if (callback.Data.StartsWith("examcourse:", StringComparison.Ordinal))
             {
-                await HandleExamCourseCallbackAsync(callback, reply, answer, edit, cancellationToken, () => answered = true);
+                await HandleExamCourseCallbackAsync(callback, reply, answer, edit, coursePicker, cancellationToken, () => answered = true);
                 return;
             }
             if (callback.Data.StartsWith("submit", StringComparison.Ordinal))
@@ -1057,7 +1072,7 @@ public sealed class MessageHandler(
                 await SafeReply(chatId, "لوحة إدارة وشوشني: https://wawshnibot.onrender.com/admin\nسجّل الدخول باسم المستخدم وكلمة المرور اللذين أعددتهما في إعدادات Render.", reply, cancellationToken);
                 return true;
             case "/help":
-                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> — ثم أرسل الرد، أو أضف نص الرد بعد المعرّف\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
+                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> — ثم أرسل الرد، أو أضف نص الرد بعد المعرّف\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
                 return true;
             case "/pending_users":
                 var pending = await users.GetPendingAsync(cancellationToken);
@@ -1775,6 +1790,7 @@ public sealed class MessageHandler(
         Func<long, string, CancellationToken, Task> reply,
         Func<string, string, CancellationToken, Task> answer,
         Func<long, int, string, CancellationToken, Task> edit,
+        Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> picker,
         CancellationToken cancellationToken,
         Action markAnswered)
     {
@@ -1827,8 +1843,7 @@ public sealed class MessageHandler(
             await SafeReply(callback.Message.Chat.Id, "تم تغيير صلاحية حسابك أثناء تنفيذ الطلب؛ لم أرسل بيانات Moodle. تواصل مع مسؤول البوت.", reply, cancellationToken);
             return;
         }
-        await SafeReply(callback.Message.Chat.Id,
-            MoodleAssignmentMessageFormatter.Format(result, DateTimeOffset.UtcNow, moodleOptions.Value.TimeZoneId), reply, cancellationToken);
+        await ShowStudyViewAsync(callback.From.Id, callback.Message.Chat.Id, result, null, reply, picker, cancellationToken);
     }
 
     private async Task HandleExamCourseCallbackAsync(
@@ -1836,6 +1851,7 @@ public sealed class MessageHandler(
         Func<long, string, CancellationToken, Task> reply,
         Func<string, string, CancellationToken, Task> answer,
         Func<long, int, string, CancellationToken, Task> edit,
+        Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> picker,
         CancellationToken cancellationToken,
         Action markAnswered)
     {
@@ -1859,8 +1875,52 @@ public sealed class MessageHandler(
         var result = await moodleBrowser.GetQuizzesAsync(callback.From.Id, courseId, cancellationToken);
         if (!await authorization.IsApprovedAsync(callback.From.Id, cancellationToken))
         { await SafeReply(callback.Message.Chat.Id, "تم تغيير صلاحية حسابك أثناء تنفيذ الطلب؛ لم أرسل بيانات Moodle. تواصل مع مسؤول البوت.", reply, cancellationToken); return; }
-        await SafeReply(callback.Message.Chat.Id, MoodleQuizMessageFormatter.Format(result, moodleOptions.Value.TimeZoneId), reply, cancellationToken);
+        await ShowStudyViewAsync(callback.From.Id, callback.Message.Chat.Id, null, result, reply, picker, cancellationToken);
     }
+
+    private async Task ShowStudyViewAsync(long userId, long chatId, MoodleAssignmentsResult? assignments, MoodleQuizResult? exams,
+        Func<long, string, CancellationToken, Task> reply,
+        Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> picker,
+        CancellationToken cancellationToken)
+    {
+        var view = new StudyView(Guid.NewGuid(), assignments, exams, DateTimeOffset.UtcNow.AddMinutes(10));
+        await SafeReply(chatId, FormatStudyView(view, MoodleStudyFilter.Pending), reply, cancellationToken);
+        if (assignments?.Kind is not (MoodleAssignmentsResultKind.Success or MoodleAssignmentsResultKind.Partial)
+            && exams?.Kind is not (MoodleQuizResultKind.Success or MoodleQuizResultKind.Partial)) return;
+
+        foreach (var entry in _studyViews)
+            if (entry.Value.ExpiresAt <= DateTimeOffset.UtcNow) _studyViews.TryRemove(entry);
+        _studyViews[userId] = view;
+        await picker(chatId, "فلترة العرض", [
+            (assignments is null ? "📝 القادمة وغير المكتملة" : "📚 تحتاج تسليم", $"study:{view.Id:N}:Pending"),
+            (assignments is null ? "✅ المكتملة" : "✅ المسلّمة", $"study:{view.Id:N}:Completed"),
+            ("عرض الكل", $"study:{view.Id:N}:All")
+        ], cancellationToken);
+    }
+
+    private async Task HandleStudyFilterAsync(CallbackQuery callback, Func<long, string, CancellationToken, Task> reply,
+        Func<string, string, CancellationToken, Task> answer, Action markAnswered, CancellationToken cancellationToken)
+    {
+        var userId = callback.From.Id;
+        var parts = callback.Data!.Split(':');
+        if (callback.Message is not { } message || message.Chat.Type != ChatType.Private || message.Chat.Id != userId
+            || !await authorization.IsApprovedAsync(userId, cancellationToken)
+            || parts.Length != 3 || !Guid.TryParseExact(parts[1], "N", out var viewId)
+            || parts[2] is not ("Pending" or "Completed" or "All")
+            || !_studyViews.TryGetValue(userId, out var view) || view.Id != viewId || view.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            await answer(callback.Id, "هذا العرض مش متاح. افتح قائمة الواجبات أو الامتحانات من جديد.", cancellationToken);
+            markAnswered();
+            return;
+        }
+        await answer(callback.Id, "تم تطبيق الفلتر.", cancellationToken);
+        markAnswered();
+        await SafeReply(message.Chat.Id, FormatStudyView(view, Enum.Parse<MoodleStudyFilter>(parts[2])), reply, cancellationToken);
+    }
+
+    private string FormatStudyView(StudyView view, MoodleStudyFilter filter) => view.Assignments is { } assignments
+        ? MoodleStudyPlanner.FormatAssignments(assignments, filter, DateTimeOffset.UtcNow, moodleOptions.Value.TimeZoneId)
+        : MoodleStudyPlanner.FormatExams(view.Exams!, filter, DateTimeOffset.UtcNow, moodleOptions.Value.TimeZoneId);
 
     private static string TruncateButtonLabel(string value) => value.Length <= 60 ? value : value[..57] + "…";
 
@@ -1938,6 +1998,7 @@ public sealed class MessageHandler(
         bool RequireWordAndPdf = false, string[]? SubmittedFiles = null, int? DeleteFileIndex = null, bool CanUploadReplacement = false);
     private sealed record PendingSubmissionFile(string FileName, string? MimeType, byte[] Contents);
     private sealed record AssignmentCoursePicker(Guid RequestId, IReadOnlyDictionary<int, string> Courses, DateTimeOffset ExpiresAt);
+    private sealed record StudyView(Guid Id, MoodleAssignmentsResult? Assignments, MoodleQuizResult? Exams, DateTimeOffset ExpiresAt);
     private enum MessageRelayContentType { Text, File, Video, Voice, Photo }
     private sealed record MessageRelayFlow(Guid RequestId, MessageRelayContentType? ContentType, DateTimeOffset ExpiresAt);
     private sealed record RelayedMessageRecipient(long AdministratorId, long TelegramUserId, DateTimeOffset ExpiresAt);

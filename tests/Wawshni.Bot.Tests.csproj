@@ -33,6 +33,7 @@
     <Compile Include="..\Services\NeonDatabaseReadiness.cs" Link="Services\NeonDatabaseReadiness.cs" />
     <Compile Include="..\Handlers\MessageHandler.cs" Link="Handlers\MessageHandler.cs" />
     <Compile Include="..\Handlers\MoodleAssignmentMessageFormatter.cs" Link="Handlers\MoodleAssignmentMessageFormatter.cs" />
+    <Compile Include="..\Handlers\MoodleStudyPlanner.cs" Link="Handlers\MoodleStudyPlanner.cs" />
     <Compile Include="..\Services\TelegramBotService.cs" Link="Services\TelegramBotService.cs" />
     <Compile Include="..\Moodle\MoodleAssignmentExtractor.cs" Link="Moodle\MoodleAssignmentExtractor.cs" />
     <Compile Include="..\Moodle\MoodleAssignmentSubmission.cs" Link="Moodle\MoodleAssignmentSubmission.cs" />
