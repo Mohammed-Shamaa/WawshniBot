@@ -10,6 +10,16 @@ namespace Wawshni.Bot.Tests;
 public class StudyDocumentTests
 {
     [Fact]
+    public void Accepts_twenty_MiB_Pdf_and_rejects_one_byte_over()
+    {
+        var pdf = new byte[20 * 1024 * 1024];
+        "%PDF-1.7"u8.CopyTo(pdf);
+        Assert.Same(pdf, StudyDocument.Read(pdf, true).Pdf);
+        Array.Resize(ref pdf, pdf.Length + 1);
+        Assert.Throws<InvalidDataException>(() => StudyDocument.Read(pdf, true));
+    }
+
+    [Fact]
     public void Extracts_text_across_Word_runs_and_paragraphs()
     {
         using var stream = new MemoryStream();

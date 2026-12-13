@@ -7,11 +7,11 @@ namespace Wawshni.Bot.Services;
 
 internal sealed record StudyDocument(string? WordText, byte[]? Pdf)
 {
-    internal static int MaxBytes(bool pdf) => (pdf ? 8 : 20) * 1024 * 1024;
+    internal const int MaxBytes = 20 * 1024 * 1024;
 
     internal static StudyDocument Read(byte[] data, bool pdf)
     {
-        if (data.Length == 0 || data.Length > MaxBytes(pdf)) throw new InvalidDataException();
+        if (data.Length == 0 || data.Length > MaxBytes) throw new InvalidDataException();
         if (pdf)
         {
             if (!data.AsSpan().StartsWith("%PDF-"u8)) throw new InvalidDataException();
