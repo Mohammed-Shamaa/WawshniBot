@@ -114,7 +114,7 @@ public sealed class GeminiChatService(
                 .ToArray();
             var payload = new GeminiRequest(
                 new GeminiInstruction([new GeminiPart(instruction ?? BuildSystemInstruction())]), contents,
-                new GeminiGenerationConfig(1200));
+                new GeminiGenerationConfig(storeInHistory ? 8192 : 1200));
             var (response, selectedModel) = await SendAcrossModelsAsync(
                 model, [fallbackModel, fallbackModel2], apiKey, payload, cancellationToken);
             using (response)
@@ -144,6 +144,10 @@ public sealed class GeminiChatService(
                 logger.LogWarning("Gemini returned no user-visible text (candidate may have been blocked or empty).");
                 return new(GeminiReplyKind.Unavailable, "لم أتمكن من صياغة رد مناسب على الرسالة. أعد صياغة سؤالك من فضلك.");
             }
+
+            if (storeInHistory && json.RootElement.GetProperty("candidates")[0].TryGetProperty("finishReason", out var reason)
+                && reason.GetString() == "MAX_TOKENS")
+                answer += "\n\nوصلت لحدّ طول الإجابة. اكتب «كمّل» وبكمل من هون.";
 
             if (storeInHistory)
             {

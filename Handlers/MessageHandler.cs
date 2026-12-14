@@ -1986,7 +1986,23 @@ public sealed class MessageHandler(
     {
         foreach (var chunk in TelegramTextChunker.Split(text))
         {
-            try { await reply(chatId, chunk, cancellationToken); }
+            if (string.IsNullOrWhiteSpace(chunk)) continue;
+            try
+            {
+                for (var attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        await reply(chatId, chunk, cancellationToken);
+                        break;
+                    }
+                    catch (Telegram.Bot.Exceptions.ApiRequestException ex) when
+                        (attempt < 2 && ex.ErrorCode == 429 && ex.Parameters?.RetryAfter is > 0)
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(ex.Parameters.RetryAfter.Value), cancellationToken);
+                    }
+                }
+            }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 logger.LogError("Failed to reply to Telegram ({ExceptionType}); response chunk length {Length}.", exception.GetType().Name, chunk.Length);

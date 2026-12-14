@@ -2,7 +2,7 @@ namespace Wawshni.Bot.Handlers;
 
 public static class TelegramTextChunker
 {
-    public static IReadOnlyList<string> Split(string text, int maxLength = 3500)
+    public static IReadOnlyList<string> Split(string text, int maxLength = 4096)
     {
         if (maxLength < 2) throw new ArgumentOutOfRangeException(nameof(maxLength));
         if (string.IsNullOrEmpty(text)) return [" "];
@@ -15,11 +15,15 @@ public static class TelegramTextChunker
             var end = offset + maxLength;
             if (char.IsHighSurrogate(text[end - 1]) && char.IsLowSurrogate(text[end])) end--;
             var newline = text.LastIndexOf('\n', end - 1, end - offset);
-            if (newline > offset + (maxLength / 2)) end = newline;
-            var chunk = text[offset..end].TrimEnd();
-            if (chunk.Length > 0) chunks.Add(chunk);
+            if (newline >= offset + maxLength / 2)
+                end = newline + 1;
+            else
+            {
+                var space = text.LastIndexOf(' ', end - 1, end - offset);
+                if (space >= offset + maxLength / 2) end = space + 1;
+            }
+            chunks.Add(text[offset..end]);
             offset = end;
-            while (offset < text.Length && char.IsWhiteSpace(text[offset])) offset++;
         }
         return chunks;
     }

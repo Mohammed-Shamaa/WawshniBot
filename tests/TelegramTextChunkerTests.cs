@@ -15,6 +15,18 @@ public sealed class TelegramTextChunkerTests
     }
 
     [Fact]
+    public void Long_Arabic_reply_preserves_paragraphs_words_and_emoji_across_messages()
+    {
+        var paragraph = string.Concat(Enumerable.Repeat("شرح الدرس بالتفصيل 📚 ", 100));
+        var input = string.Join("\n\n", Enumerable.Repeat(paragraph, 7));
+        var chunks = TelegramTextChunker.Split(input);
+        Assert.True(chunks.Count >= 3);
+        Assert.All(chunks, part => Assert.InRange(part.Length, 1, 4096));
+        Assert.Equal(input, string.Concat(chunks));
+        Assert.Single(TelegramTextChunker.Split(new string('ع', 4096)));
+    }
+
+    [Fact]
     public void Does_not_split_surrogate_pairs()
     {
         var chunks = TelegramTextChunker.Split(new string('a', 4) + "😀" + new string('b', 4), 5);
