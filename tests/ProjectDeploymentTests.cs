@@ -88,6 +88,32 @@ public sealed class ProjectDeploymentTests
     private static IConfiguration Config(string key, string value) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { [$"Deployments:{key}"] = value }).Build();
 
+    [Fact]
+    public async Task Secondary_Render_project_redeploy_uses_secondary_credentials()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Deployments:RenderApiKey"] = "primary",
+            ["Deployments:Wisal:RenderApiKey"] = "secondary"
+        }).Build();
+        using var client = new HttpClient(new FakeProvider((request, _) =>
+        {
+            var account = request.Headers.Authorization?.Parameter;
+            if (request.Method == HttpMethod.Post)
+            {
+                Assert.Equal("secondary", account);
+                Assert.EndsWith("/srv-secondary/deploys", request.RequestUri!.AbsolutePath);
+                return """{"id":"dep-new"}""";
+            }
+            return $$$"""[{"service":{"id":"srv-{{{account}}}","name":"shared"}}]""";
+        }));
+        var service = new ProjectDeploymentService(client, configuration);
+        var projects = await service.ListProjectsAsync(DeploymentProvider.Render, default);
+        Assert.Equal(2, projects.Count);
+        var second = Assert.Single(projects, project => project.Scope == "wisal");
+        Assert.Equal("dep-new", (await service.RedeployAsync(DeploymentProvider.Render, second, default)).Id);
+    }
+
     private sealed class FakeProvider(Func<HttpRequestMessage, string?, string> reply) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)

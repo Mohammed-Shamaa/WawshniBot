@@ -7,7 +7,7 @@ using Microsoft.Extensions.Configuration;
 namespace Wawshni.Bot.Services;
 
 internal enum DeploymentProvider { Render, Vercel, GitHub }
-internal sealed record DeploymentProject(string Id, string Name, string Scope, string? TeamId = null);
+internal sealed record DeploymentProject(string Id, string Name, string Scope, string? TeamId = null, string? Account = null);
 internal sealed record DeploymentReceipt(string Id, string? Status);
 internal sealed class DeploymentCommandException(string message) : Exception(message);
 
@@ -15,6 +15,17 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
 {
     internal async Task<IReadOnlyList<DeploymentProject>> ListProjectsAsync(DeploymentProvider provider, CancellationToken token)
     {
+        var primary = ListAccountProjectsAsync(provider, null, token);
+        var setting = provider == DeploymentProvider.Render ? "RenderApiKey" : "VercelToken";
+        if (string.IsNullOrWhiteSpace(configuration[$"Deployments:Wisal:{setting}"]))
+            return await primary;
+        var inventories = await Task.WhenAll(primary, ListAccountProjectsAsync(provider, "Wisal", token));
+        return inventories.SelectMany(projects => projects).DistinctBy(project => project.Id).ToArray();
+    }
+
+    private async Task<IReadOnlyList<DeploymentProject>> ListAccountProjectsAsync(DeploymentProvider provider, string? account, CancellationToken token)
+    {
+        var scope = account?.ToLowerInvariant() ?? "main";
         if (provider == DeploymentProvider.Render)
         {
             var projects = new List<DeploymentProject>();
@@ -24,13 +35,13 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
             {
                 var path = "v1/services?limit=100&includePreviews=false";
                 if (cursor != null) path += "&cursor=" + Uri.EscapeDataString(cursor);
-                var page = await RequestAsync(provider, path, token);
+                var page = await RequestAsync(provider, path, token, account: account);
                 cursor = null;
                 foreach (var entry in page.EnumerateArray())
                 {
                     var service = entry.GetProperty("service");
                     projects.Add(new(service.GetProperty("id").GetString()!, service.GetProperty("name").GetString()!,
-                        ReadString(service, "type") ?? "service"));
+                        scope, Account: account));
                     cursor = ReadString(entry, "cursor");
                 }
                 if (cursor != null && !cursors.Add(cursor)) throw RepeatedPage(provider);
@@ -39,19 +50,19 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
         }
 
         // A team-scoped token may use an explicit team ID. Other tokens discover their accessible teams.
-        var teamId = configuration["Deployments:VercelTeamId"]?.Trim();
+        var teamId = configuration[ConfigurationKey("VercelTeamId", account)]?.Trim();
         if (!string.IsNullOrEmpty(teamId))
-            return await ListVercelProjectsAsync(teamId, teamId, token);
+            return await ListVercelProjectsAsync(teamId, scope, account, token);
 
-        var teams = await ReadVercelPagesAsync("v2/teams?limit=100", "teams", "until", token);
+        var teams = await ReadVercelPagesAsync("v2/teams?limit=100", "teams", "until", account, token);
         if (teams.Count == 0)
-            return await ListVercelProjectsAsync(null, "الحساب الشخصي", token);
+            return await ListVercelProjectsAsync(null, scope, account, token);
 
         var teamProjects = new List<DeploymentProject>();
         foreach (var team in teams)
         {
             var id = team.GetProperty("id").GetString()!;
-            teamProjects.AddRange(await ListVercelProjectsAsync(id, ReadString(team, "slug") ?? id, token));
+            teamProjects.AddRange(await ListVercelProjectsAsync(id, $"{scope}/{ReadString(team, "slug") ?? id}", account, token));
         }
         return teamProjects.DistinctBy(project => project.Id).ToArray();
     }
@@ -73,30 +84,30 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
         if (provider == DeploymentProvider.Render)
         {
             var deploy = await RequestAsync(provider, $"v1/services/{id}/deploys", token,
-                new { clearCache = "do_not_clear" });
+                new { clearCache = "do_not_clear" }, project.Account);
             return new(deploy.GetProperty("id").GetString()!, ReadString(deploy, "status"));
         }
 
         var team = TeamQuery(project.TeamId);
-        var details = await RequestAsync(provider, $"v9/projects/{id}?{team.TrimStart('&')}", token);
+        var details = await RequestAsync(provider, $"v9/projects/{id}?{team.TrimStart('&')}", token, account: project.Account);
         if (!details.TryGetProperty("targets", out var targets) || targets.ValueKind != JsonValueKind.Object
             || !targets.TryGetProperty("production", out var production) || production.ValueKind != JsonValueKind.Object
             || ReadString(production, "id") is not { } deploymentId)
             throw new DeploymentCommandException($"مشروع {project.Name} ما ظهر إله نشر Production حالي على Vercel لإعادة نشره.");
 
         var result = await RequestAsync(provider, $"v13/deployments?forceNew=1{team}", token,
-            new { name = project.Name, project = project.Id, deploymentId, target = "production" });
+            new { name = project.Name, project = project.Id, deploymentId, target = "production" }, project.Account);
         return new(result.GetProperty("id").GetString()!, ReadString(result, "readyState"));
     }
 
-    private async Task<IReadOnlyList<DeploymentProject>> ListVercelProjectsAsync(string? teamId, string scope, CancellationToken token)
+    private async Task<IReadOnlyList<DeploymentProject>> ListVercelProjectsAsync(string? teamId, string scope, string? account, CancellationToken token)
     {
-        var projects = await ReadVercelPagesAsync($"v10/projects?limit=100{TeamQuery(teamId)}", "projects", "from", token);
+        var projects = await ReadVercelPagesAsync($"v10/projects?limit=100{TeamQuery(teamId)}", "projects", "from", account, token);
         return projects.Select(project => new DeploymentProject(project.GetProperty("id").GetString()!,
-            project.GetProperty("name").GetString()!, scope, teamId)).ToArray();
+            project.GetProperty("name").GetString()!, scope, teamId, account)).ToArray();
     }
 
-    private async Task<IReadOnlyList<JsonElement>> ReadVercelPagesAsync(string path, string collection, string cursorParameter, CancellationToken token)
+    private async Task<IReadOnlyList<JsonElement>> ReadVercelPagesAsync(string path, string collection, string cursorParameter, string? account, CancellationToken token)
     {
         var entries = new List<JsonElement>();
         var cursors = new HashSet<string>();
@@ -104,7 +115,7 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
         do
         {
             var url = cursor == null ? path : path + $"&{cursorParameter}=" + Uri.EscapeDataString(cursor);
-            var page = await RequestAsync(DeploymentProvider.Vercel, url, token);
+            var page = await RequestAsync(DeploymentProvider.Vercel, url, token, account: account);
             if (page.ValueKind == JsonValueKind.Array)
             {
                 entries.AddRange(page.EnumerateArray());
@@ -119,7 +130,7 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
         return entries;
     }
 
-    private async Task<JsonElement> RequestAsync(DeploymentProvider provider, string path, CancellationToken token, object? body = null)
+    private async Task<JsonElement> RequestAsync(DeploymentProvider provider, string path, CancellationToken token, object? body = null, string? account = null)
     {
         var (host, setting) = provider switch
         {
@@ -127,7 +138,7 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
             DeploymentProvider.Vercel => ("https://api.vercel.com/", "VercelToken"),
             _ => ("https://api.github.com/", "GitHubToken")
         };
-        var credential = configuration[$"Deployments:{setting}"]?.Trim();
+        var credential = configuration[ConfigurationKey(setting, account)]?.Trim();
         if (string.IsNullOrWhiteSpace(credential))
             throw new DeploymentCommandException($"ربط {provider} بحاجة لإعداد Deployments__{setting} على خدمة وشوشني.");
 
@@ -147,6 +158,9 @@ public sealed class ProjectDeploymentService(HttpClient http, IConfiguration con
     }
 
     private static string TeamQuery(string? id) => id == null ? "" : "&teamId=" + Uri.EscapeDataString(id);
+
+    private static string ConfigurationKey(string setting, string? account) =>
+        account == null ? $"Deployments:{setting}" : $"Deployments:{account}:{setting}";
 
     private static string? ReadString(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;

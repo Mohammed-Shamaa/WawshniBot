@@ -1151,11 +1151,11 @@ public sealed class MessageHandler(
                 (string.Equals(project.Name, selection[0], StringComparison.OrdinalIgnoreCase)
                     || string.Equals(project.Id, selection[0], StringComparison.OrdinalIgnoreCase))
                 && (selection.Length == 1 || string.Equals(project.Scope, selection[1], StringComparison.OrdinalIgnoreCase))).ToArray();
-            if (matches.Length > 1 && provider == DeploymentProvider.Vercel)
+            if (matches.Length > 1 && matches.Select(project => project.Scope).Distinct().Count() > 1)
             {
                 var choices = matches.OrderBy(project => project.Scope)
-                    .Select(project => $"• {project.Scope}\n/redeploy vercel {project.Name} @{project.Scope}");
-                await SafeReply(chatId, $"في أكثر من مشروع اسمه «{selection[0]}». أي فريق بتقصد؟\n\n"
+                    .Select(project => $"• {project.Scope}\n/redeploy {provider.ToString().ToLowerInvariant()} {project.Name} @{project.Scope}");
+                await SafeReply(chatId, $"في أكثر من مشروع اسمه «{selection[0]}». أي حساب أو فريق بتقصد؟\n\n"
                     + string.Join("\n\n", choices), reply, token);
                 return;
             }

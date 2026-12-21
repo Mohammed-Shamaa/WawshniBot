@@ -38,6 +38,8 @@ On the Wawshni Render service, set the secret environment variables for the prov
 - `Deployments__VercelToken` grants access to list and redeploy projects within the token's scope. Optionally set `Deployments__VercelTeamId` for a single team. Otherwise Wawshni discovers the teams available to the token.
 - `Deployments__GitHubToken` enables `/github_repos` for the account's repositories. A fine-grained token with Metadata read permission is sufficient.
 
+To connect the Wisal account too, set `Deployments__Wisal__RenderApiKey` and `Deployments__Wisal__VercelToken`. Set `Deployments__Wisal__VercelTeamId` when the token is scoped to a single team. Use that team's ID from the Wisal account. For matching project names the bot offers the account names `main` and `wisal`.
+
 In the configured administrator's private Telegram chat, send `/deploy_projects render` or `/deploy_projects vercel` to see project names. To redeploy, send `/redeploy vercel akeela` or «بدي تعملي ريدبلوي لمشروع akeela في فيرسيل». If a name matches more than one Vercel project, Wawshni asks which team to use and shows a command for each team. Render starts a standard manual deploy using the service's configured source. Vercel rebuilds the deployment currently assigned to Production. Wawshni reports the deploy ID when the provider accepts the request.
 
 ## Render Web Service
