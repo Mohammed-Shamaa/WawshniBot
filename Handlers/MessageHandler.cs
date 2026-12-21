@@ -35,7 +35,6 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
     private readonly HashSet<int> _deploymentMessages = [];
-    private (DeploymentProvider Provider, DateTimeOffset ExpiresAt)? _lastListedDeployment;
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
     internal const string AdministratorReplyHeader = "💌 رد من المهندس محمد:";
     internal const string AdministratorReplyNotice = AdministratorReplyHeader + "\nللرد، اختار Reply على هاي الرسالة واكتب ردّك.";
@@ -265,10 +264,9 @@ public sealed class MessageHandler(
             if (message.Chat.Id == userId && message.ForwardOrigin == null && message.ViaBot == null
                 && message.ReplyToMessage == null && !_flows.ContainsKey(userId)
                 && !_assignmentSubmissionFlows.ContainsKey(userId)
-                && ProjectDeploymentCommand.Parse(command, messageText,
-                    _lastListedDeployment is { } last && last.ExpiresAt > DateTimeOffset.UtcNow ? last.Provider : null) is { } deployCommand)
+                && ProjectDeploymentCommand.Parse(command, messageText) is { } deployCommand)
             {
-                await HandleProjectDeploymentAsync(deployCommand, message, reply, cancellationToken);
+                await HandleProjectDeploymentAsync(deployCommand, message, reply, coursePicker, cancellationToken);
                 return;
             }
 
@@ -953,6 +951,16 @@ public sealed class MessageHandler(
                 answered = true;
                 return;
             }
+            if (callback.Data is "deploy-provider:vercel" or "deploy-provider:render")
+            {
+                if (callback.Message.Chat.Type != ChatType.Private || callback.Message.Chat.Id != callback.From.Id)
+                    return;
+                var provider = callback.Data == "deploy-provider:vercel" ? DeploymentProvider.Vercel : DeploymentProvider.Render;
+                await answer(callback.Id, "جارٍ عرض المشاريع", cancellationToken);
+                answered = true;
+                await HandleProjectDeploymentAsync(new(provider, ""), callback.Message, reply, coursePicker, cancellationToken);
+                return;
+            }
             var parts = callback.Data.Split(':', 3);
             if (parts.Length == 3 && parts[0] == "legacyreply")
             {
@@ -1112,13 +1120,16 @@ public sealed class MessageHandler(
     }
 
     private async Task HandleProjectDeploymentAsync(ProjectDeploymentCommand command, Message message,
-        Func<long, string, CancellationToken, Task> reply, CancellationToken token)
+        Func<long, string, CancellationToken, Task> reply,
+        Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> coursePicker,
+        CancellationToken token)
     {
         const string help = "اعرض المشاريع بـ /deploy_projects render أو /deploy_projects vercel. لإعادة النشر اكتب /redeploy vercel اسم-المشروع أو استخدم render.";
         var chatId = message.Chat.Id;
         if (command.Provider is not { } provider)
         {
-            await SafeReply(chatId, help, reply, token);
+            await coursePicker(chatId, "على أي منصة بدك تعيد النشر؟",
+                [("Vercel", "deploy-provider:vercel"), ("Render", "deploy-provider:render")], token);
             return;
         }
 
@@ -1136,12 +1147,13 @@ public sealed class MessageHandler(
             var projects = await deployments.ListProjectsAsync(provider, token);
             if (string.IsNullOrEmpty(command.Project))
             {
-                _lastListedDeployment = (provider, DateTimeOffset.UtcNow.AddMinutes(10));
                 var heading = command.Project == null ? $"المشاريع المتاحة على {provider}" : $"أي مشروع بدك تعيد نشره على {provider}؟";
                 var result = projects.Count > 0 ? heading + "\n" +
                     string.Join("\n", projects.Select(project => project.Name).Distinct(StringComparer.OrdinalIgnoreCase)
                         .OrderBy(name => name, StringComparer.OrdinalIgnoreCase).Select(name => $"• {name}"))
                     : $"ما ظهر أي مشروع متاح على {provider}.";
+                if (command.Project != null && projects.Count > 0)
+                    result += $"\n\nلإعادة النشر اكتب /redeploy {provider.ToString().ToLowerInvariant()} اسم-المشروع";
                 await SafeReply(chatId, result, reply, token);
                 return;
             }

@@ -28,13 +28,13 @@ public sealed class ProjectDeploymentTests
     [Fact]
     public void Recognizes_request_to_choose_a_project_and_explicit_followup()
     {
-        Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, ""),
-            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع فيهم", DeploymentProvider.Vercel));
-        Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, "akeela"),
-            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع akeela", DeploymentProvider.Vercel));
-        Assert.Null(ProjectDeploymentCommand.Parse("akeela", "akeela", DeploymentProvider.Vercel));
-        Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, "wesal-platform"),
-            ProjectDeploymentCommand.Parse("اعمل", "اعمل لي ديبلوي لمشروع وصال", DeploymentProvider.Vercel));
+        Assert.Equal(new ProjectDeploymentCommand(null, ""),
+            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع فيهم"));
+        Assert.Equal(new ProjectDeploymentCommand(null, "akeela"),
+            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع akeela"));
+        Assert.Null(ProjectDeploymentCommand.Parse("akeela", "akeela"));
+        Assert.Equal(new ProjectDeploymentCommand(null, "wesal-platform"),
+            ProjectDeploymentCommand.Parse("اعمل", "اعمل لي ديبلوي لمشروع وصال"));
     }
 
     [Fact]

@@ -6,7 +6,7 @@ using Wawshni.Bot.Services;
 
 internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Provider, string? Project = null)
 {
-    internal static ProjectDeploymentCommand? Parse(string command, string text, DeploymentProvider? lastProvider = null)
+    internal static ProjectDeploymentCommand? Parse(string command, string text)
     {
         if (command == "/github_repos") return new(DeploymentProvider.GitHub);
         if (command is "/deploy_projects" or "/redeploy")
@@ -22,7 +22,7 @@ internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Prov
             var followup = NaturalDeployFollowup().Match(text.Replace("ـ", ""));
             if (!followup.Success) return null;
             var projectName = followup.Groups["project"].Value.Trim();
-            return new(lastProvider, projectName == "وصال" ? "wesal-platform" : projectName);
+            return new(null, projectName == "وصال" ? "wesal-platform" : projectName);
         }
         var project = request.Groups["project"].Value.Trim(' ', '"', '\'', '«', '»');
         return new(ParseProvider(request.Groups["provider"].Value), project);
