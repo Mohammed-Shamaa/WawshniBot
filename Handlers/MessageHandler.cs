@@ -1135,18 +1135,30 @@ public sealed class MessageHandler(
             if (command.Project == null)
             {
                 var result = projects.Count > 0 ? $"المشاريع المتاحة على {provider}\n" +
-                    string.Join("\n", projects.OrderBy(project => project.Name).Select(project => $"• {project.Name} ({project.Scope}) — {project.Id}"))
+                    string.Join("\n", projects.Select(project => project.Name).Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(name => name, StringComparer.OrdinalIgnoreCase).Select(name => $"• {name}"))
                     : $"ما ظهر أي مشروع متاح على {provider}.";
                 await SafeReply(chatId, result, reply, token);
                 return;
             }
 
-            var matches = projects.Where(project => string.Equals(project.Name, command.Project, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(project.Id, command.Project, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var selection = command.Project.Split(" @", 2, StringSplitOptions.TrimEntries);
+            var matches = projects.Where(project =>
+                (string.Equals(project.Name, selection[0], StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(project.Id, selection[0], StringComparison.OrdinalIgnoreCase))
+                && (selection.Length == 1 || string.Equals(project.Scope, selection[1], StringComparison.OrdinalIgnoreCase))).ToArray();
+            if (matches.Length > 1 && provider == DeploymentProvider.Vercel)
+            {
+                var choices = matches.OrderBy(project => project.Scope)
+                    .Select(project => $"• {project.Scope}\n/redeploy vercel {project.Name} @{project.Scope}");
+                await SafeReply(chatId, $"في أكثر من مشروع اسمه «{selection[0]}». أي فريق بتقصد؟\n\n"
+                    + string.Join("\n\n", choices), reply, token);
+                return;
+            }
             if (matches.Length != 1)
             {
                 var result = matches.Length == 0 ? $"ما لقيت مشروع بالاسم «{command.Project}» على {provider}."
-                    : "في أكثر من مشروع بنفس الاسم. استخدم معرّف المشروع حتى أحدّد المطلوب.";
+                    : "في أكثر من خدمة بنفس الاسم على Render. اختار الخدمة من لوحة Render حتى تتأكد من الهدف.";
                 await SafeReply(chatId, result + "\n" + help, reply, token);
                 return;
             }
