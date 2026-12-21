@@ -35,6 +35,7 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
     private readonly HashSet<int> _deploymentMessages = [];
+    private (DeploymentProvider Provider, DateTimeOffset ExpiresAt)? _lastListedDeployment;
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
     internal const string AdministratorReplyHeader = "💌 رد من المهندس محمد:";
     internal const string AdministratorReplyNotice = AdministratorReplyHeader + "\nللرد، اختار Reply على هاي الرسالة واكتب ردّك.";
@@ -264,7 +265,8 @@ public sealed class MessageHandler(
             if (message.Chat.Id == userId && message.ForwardOrigin == null && message.ViaBot == null
                 && message.ReplyToMessage == null && !_flows.ContainsKey(userId)
                 && !_assignmentSubmissionFlows.ContainsKey(userId)
-                && ProjectDeploymentCommand.Parse(command, messageText) is { } deployCommand)
+                && ProjectDeploymentCommand.Parse(command, messageText,
+                    _lastListedDeployment is { } last && last.ExpiresAt > DateTimeOffset.UtcNow ? last.Provider : null) is { } deployCommand)
             {
                 await HandleProjectDeploymentAsync(deployCommand, message, reply, cancellationToken);
                 return;
@@ -1114,7 +1116,7 @@ public sealed class MessageHandler(
     {
         const string help = "اعرض المشاريع بـ /deploy_projects render أو /deploy_projects vercel. لإعادة النشر اكتب /redeploy vercel اسم-المشروع أو استخدم render.";
         var chatId = message.Chat.Id;
-        if (command.Provider is not { } provider || command.Project == "")
+        if (command.Provider is not { } provider)
         {
             await SafeReply(chatId, help, reply, token);
             return;
@@ -1132,9 +1134,11 @@ public sealed class MessageHandler(
             }
 
             var projects = await deployments.ListProjectsAsync(provider, token);
-            if (command.Project == null)
+            if (string.IsNullOrEmpty(command.Project))
             {
-                var result = projects.Count > 0 ? $"المشاريع المتاحة على {provider}\n" +
+                _lastListedDeployment = (provider, DateTimeOffset.UtcNow.AddMinutes(10));
+                var heading = command.Project == null ? $"المشاريع المتاحة على {provider}" : $"أي مشروع بدك تعيد نشره على {provider}؟";
+                var result = projects.Count > 0 ? heading + "\n" +
                     string.Join("\n", projects.Select(project => project.Name).Distinct(StringComparer.OrdinalIgnoreCase)
                         .OrderBy(name => name, StringComparer.OrdinalIgnoreCase).Select(name => $"• {name}"))
                     : $"ما ظهر أي مشروع متاح على {provider}.";

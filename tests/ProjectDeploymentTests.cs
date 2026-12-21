@@ -26,6 +26,16 @@ public sealed class ProjectDeploymentTests
         Assert.Null(ProjectDeploymentCommand.Parse(text.Split(' ')[0], text));
 
     [Fact]
+    public void Recognizes_request_to_choose_a_project_and_explicit_followup()
+    {
+        Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, ""),
+            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع فيهم", DeploymentProvider.Vercel));
+        Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, "akeela"),
+            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع akeela", DeploymentProvider.Vercel));
+        Assert.Null(ProjectDeploymentCommand.Parse("akeela", "akeela", DeploymentProvider.Vercel));
+    }
+
+    [Fact]
     public async Task Render_follows_service_cursors_and_deploys_the_selected_service()
     {
         using var client = new HttpClient(new FakeProvider((request, _) =>

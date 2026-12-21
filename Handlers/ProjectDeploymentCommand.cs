@@ -6,7 +6,7 @@ using Wawshni.Bot.Services;
 
 internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Provider, string? Project = null)
 {
-    internal static ProjectDeploymentCommand? Parse(string command, string text)
+    internal static ProjectDeploymentCommand? Parse(string command, string text, DeploymentProvider? lastProvider = null)
     {
         if (command == "/github_repos") return new(DeploymentProvider.GitHub);
         if (command is "/deploy_projects" or "/redeploy")
@@ -17,7 +17,12 @@ internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Prov
         }
 
         var request = NaturalRedeploy().Match(text.Replace("ـ", ""));
-        if (!request.Success) return null;
+        if (!request.Success)
+        {
+            var followup = NaturalDeployFollowup().Match(text.Replace("ـ", ""));
+            if (!followup.Success) return null;
+            return new(lastProvider, followup.Groups["project"].Value.Trim());
+        }
         var project = request.Groups["project"].Value.Trim(' ', '"', '\'', '«', '»');
         return new(ParseProvider(request.Groups["provider"].Value), project);
     }
@@ -32,4 +37,8 @@ internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Prov
     [GeneratedRegex("""^(?:(?:بدي|بدّي|ممكن|لو سمحت)\s+)?(?:(?:تعمل(?:لي|ي)?|اعملي|اعمل|تسوي|سوّي)\s+)?(?:ريدبلوي|ريديبلوي|إعادة نشر|اعادة نشر|redeploy)\s+(?:ل(?:مشروع\s+)?|مشروع\s+)?(?<project>[a-z0-9_«»"' -]+?)\s+(?:في|على|ع|ب|on)\s*(?<provider>render|vercel|ريندر|رندر|فيرسيل|فيرسل|فيرسِل)[.!؟?]?$""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NaturalRedeploy();
+
+    [GeneratedRegex("""^(?:(?:بدي|بدّي|ممكن)\s+)?(?:(?:اعمل|أعمل|تعمل(?:لي|ي)?)\s+)?(?:ديبلوي|ريدبلوي|ريديبلوي|إعادة نشر|اعادة نشر|deploy|redeploy)(?:\s+(?:لمشروع|مشروع)\s+(?:فيهم|منهم|(?<project>[a-z0-9_-]+)))?[؟?.!]?$""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NaturalDeployFollowup();
 }
