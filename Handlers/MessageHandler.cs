@@ -35,6 +35,7 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
     private readonly HashSet<int> _deploymentMessages = [];
+    private readonly ConcurrentDictionary<long, DeploymentPicker> _deploymentPickers = new();
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
     internal const string AdministratorReplyHeader = "💌 رد من المهندس محمد:";
     internal const string AdministratorReplyNotice = AdministratorReplyHeader + "\nللرد، اختار Reply على هاي الرسالة واكتب ردّك.";
@@ -961,6 +962,12 @@ public sealed class MessageHandler(
                 await HandleProjectDeploymentAsync(new(provider, ""), callback.Message, reply, coursePicker, cancellationToken);
                 return;
             }
+            if (callback.Data.StartsWith("deploy-project:", StringComparison.Ordinal))
+            {
+                await HandleDeploymentPickerAsync(callback, reply, answer, coursePicker, cancellationToken);
+                answered = true;
+                return;
+            }
             var parts = callback.Data.Split(':', 3);
             if (parts.Length == 3 && parts[0] == "legacyreply")
             {
@@ -1145,6 +1152,15 @@ public sealed class MessageHandler(
             }
 
             var projects = await deployments.ListProjectsAsync(provider, token);
+            if (command.Project == "" && projects.Count > 0)
+            {
+                var picker = new DeploymentPicker(Guid.NewGuid(), provider,
+                    projects.OrderBy(project => project.Name, StringComparer.OrdinalIgnoreCase).ThenBy(project => project.Scope).ToArray(),
+                    DateTimeOffset.UtcNow.AddMinutes(10));
+                _deploymentPickers[chatId] = picker;
+                await ShowDeploymentProjectsAsync(chatId, picker, 0, coursePicker, token);
+                return;
+            }
             if (string.IsNullOrEmpty(command.Project))
             {
                 var heading = command.Project == null ? $"المشاريع المتاحة على {provider}" : $"أي مشروع بدك تعيد نشره على {provider}؟";
@@ -1152,8 +1168,6 @@ public sealed class MessageHandler(
                     string.Join("\n", projects.Select(project => project.Name).Distinct(StringComparer.OrdinalIgnoreCase)
                         .OrderBy(name => name, StringComparer.OrdinalIgnoreCase).Select(name => $"• {name}"))
                     : $"ما ظهر أي مشروع متاح على {provider}.";
-                if (command.Project != null && projects.Count > 0)
-                    result += $"\n\nلإعادة النشر اكتب /redeploy {provider.ToString().ToLowerInvariant()} اسم-المشروع";
                 await SafeReply(chatId, result, reply, token);
                 return;
             }
@@ -1188,8 +1202,7 @@ public sealed class MessageHandler(
             }
             var project = matches[0];
             var deploy = await deployments.RedeployAsync(provider, project, token);
-            await SafeReply(chatId, $"✅ {provider} استلم طلب إعادة نشر «{project.Name}».\nمعرّف النشر {deploy.Id}"
-                + (deploy.Status == null ? "" : $"\nالحالة الحالية {deploy.Status}"), reply, token);
+            await SendDeploymentReceiptAsync(chatId, provider, project, deploy, reply, token);
         }
         catch (DeploymentCommandException exception)
         {
@@ -1201,6 +1214,99 @@ public sealed class MessageHandler(
             await SafeReply(chatId, $"تعذّر التحقق من نتيجة الطلب على {provider}. راجع لوحة المنصة قبل إعادة الطلب.", reply, token);
         }
     }
+
+    private sealed record DeploymentPicker(Guid Id, DeploymentProvider Provider, DeploymentProject[] Projects,
+        DateTimeOffset ExpiresAt, int? SelectedIndex = null);
+
+    private const int DeploymentPageSize = 20;
+
+    private static async Task ShowDeploymentProjectsAsync(long chatId, DeploymentPicker picker, int offset,
+        Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> show, CancellationToken token)
+    {
+        var duplicateNames = picker.Projects.GroupBy(project => project.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var choices = picker.Projects.Skip(offset).Take(DeploymentPageSize).Select((project, index) =>
+            (TruncateButtonLabel(duplicateNames.Contains(project.Name) ? $"{project.Name} ({project.Scope})" : project.Name),
+                $"deploy-project:pick:{picker.Id:N}:{offset + index}")).ToList();
+        if (offset > 0)
+            choices.Add(("السابق", $"deploy-project:page:{picker.Id:N}:{offset - DeploymentPageSize}"));
+        if (offset + DeploymentPageSize < picker.Projects.Length)
+            choices.Add(("التالي", $"deploy-project:page:{picker.Id:N}:{offset + DeploymentPageSize}"));
+        choices.Add(("إلغاء", $"deploy-project:cancel:{picker.Id:N}:0"));
+        await show(chatId, $"أي مشروع بدك تعيد نشره على {picker.Provider}؟", choices, token);
+    }
+
+    private async Task HandleDeploymentPickerAsync(CallbackQuery callback,
+        Func<long, string, CancellationToken, Task> reply, Func<string, string, CancellationToken, Task> answer,
+        Func<long, string, IReadOnlyList<(string Text, string CallbackData)>, CancellationToken, Task> show, CancellationToken token)
+    {
+        var chatId = callback.From.Id;
+        var parts = callback.Data!.Split(':');
+        if (callback.Message?.Chat.Type != ChatType.Private || callback.Message.Chat.Id != chatId
+            || parts.Length != 4 || !Guid.TryParseExact(parts[2], "N", out var id)
+            || !_deploymentPickers.TryGetValue(chatId, out var picker) || picker.Id != id
+            || picker.ExpiresAt <= DateTimeOffset.UtcNow || !int.TryParse(parts[3], out var index)
+            || index < 0 || index >= picker.Projects.Length)
+        {
+            await answer(callback.Id, "انتهت صلاحية الاختيار. اطلب عرض المشاريع من جديد.", token);
+            return;
+        }
+
+        switch (parts[1])
+        {
+            case "page" when picker.SelectedIndex == null && index % DeploymentPageSize == 0:
+                await answer(callback.Id, "جارٍ عرض المشاريع", token);
+                await ShowDeploymentProjectsAsync(chatId, picker, index, show, token);
+                return;
+            case "pick" when picker.SelectedIndex == null:
+                var selected = picker with { Id = Guid.NewGuid(), SelectedIndex = index };
+                if (_deploymentPickers.TryUpdate(chatId, selected, picker))
+                {
+                    var project = picker.Projects[index];
+                    await answer(callback.Id, "تم اختيار المشروع", token);
+                    await show(chatId, $"تأكد إنك بدك تعيد نشر «{project.Name}» على {picker.Provider} (الحساب {project.Scope})؟",
+                        [("تأكيد الديبلوي", $"deploy-project:confirm:{selected.Id:N}:{index}"),
+                         ("إلغاء", $"deploy-project:cancel:{selected.Id:N}:{index}")], token);
+                    return;
+                }
+                break;
+            case "cancel":
+                if (_deploymentPickers.TryRemove(new KeyValuePair<long, DeploymentPicker>(chatId, picker)))
+                {
+                    await answer(callback.Id, "تم إلغاء الديبلوي", token);
+                    return;
+                }
+                break;
+            case "confirm" when picker.SelectedIndex == index:
+                if (_deploymentPickers.TryRemove(new KeyValuePair<long, DeploymentPicker>(chatId, picker)))
+                {
+                    await answer(callback.Id, "جارٍ إرسال طلب الديبلوي", token);
+                    var project = picker.Projects[index];
+                    try
+                    {
+                        var deploy = await deployments.RedeployAsync(picker.Provider, project, token);
+                        await SendDeploymentReceiptAsync(chatId, picker.Provider, project, deploy, reply, token);
+                    }
+                    catch (DeploymentCommandException exception)
+                    {
+                        await SafeReply(chatId, exception.Message, reply, token);
+                    }
+                    catch (Exception exception) when (!token.IsCancellationRequested)
+                    {
+                        logger.LogWarning("Project deployment confirmation failed on {Provider} ({ExceptionType}).", picker.Provider, exception.GetType().Name);
+                        await SafeReply(chatId, $"تعذّر التحقق من نتيجة الطلب على {picker.Provider}. راجع لوحة المنصة قبل إعادة الطلب.", reply, token);
+                    }
+                    return;
+                }
+                break;
+        }
+        await answer(callback.Id, "تم استخدام هذا الاختيار أو انتهت صلاحيته.", token);
+    }
+
+    private Task SendDeploymentReceiptAsync(long chatId, DeploymentProvider provider, DeploymentProject project, DeploymentReceipt deploy,
+        Func<long, string, CancellationToken, Task> reply, CancellationToken token) =>
+        SafeReply(chatId, $"✅ {provider} استلم طلب إعادة نشر «{project.Name}».\nمعرّف النشر {deploy.Id}"
+            + (deploy.Status == null ? "" : $"\nالحالة الحالية {deploy.Status}"), reply, token);
 
     private async Task<bool> HandleAdminCommandAsync(string command, string messageText, long adminId, long chatId,
         Func<long, string, CancellationToken, Task> reply,
