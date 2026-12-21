@@ -29,6 +29,8 @@ public sealed class ProjectDeploymentTests
     public void Recognizes_request_to_choose_a_project_and_explicit_followup()
     {
         Assert.Equal(new ProjectDeploymentCommand(null, ""),
+            ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع"));
+        Assert.Equal(new ProjectDeploymentCommand(null, ""),
             ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع فيهم"));
         Assert.Equal(new ProjectDeploymentCommand(null, "akeela"),
             ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع akeela"));

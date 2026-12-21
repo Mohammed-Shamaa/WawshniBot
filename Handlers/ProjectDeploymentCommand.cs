@@ -39,7 +39,7 @@ internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Prov
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NaturalRedeploy();
 
-    [GeneratedRegex("""^(?:(?:بدي|بدّي|ممكن)\s+)?(?:(?:[اأ]عمل(?:لي|\s+لي)?|تعمل(?:لي|ي|\s+لي)?)\s+)?(?:ديبلوي|ريدبلوي|ريديبلوي|إعادة نشر|اعادة نشر|deploy|redeploy)(?:\s+(?:لمشروع|مشروع)\s+(?:فيهم|منهم|(?<project>[a-z0-9_-]+|وصال)))?[؟?.!]?$""",
+    [GeneratedRegex("""^(?:(?:بدي|بدّي|ممكن)\s+)?(?:(?:[اأ]عمل(?:لي|\s+لي)?|تعمل(?:لي|ي|\s+لي)?)\s+)?(?:ديبلوي|ريدبلوي|ريديبلوي|إعادة نشر|اعادة نشر|deploy|redeploy)(?:\s+(?:لمشروع|مشروع)(?:\s+(?:فيهم|منهم|(?<project>[a-z0-9_-]+|وصال)))?)?[؟?.!]?$""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NaturalDeployFollowup();
 }
