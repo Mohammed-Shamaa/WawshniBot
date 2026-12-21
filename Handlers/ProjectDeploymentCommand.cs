@@ -21,7 +21,8 @@ internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Prov
         {
             var followup = NaturalDeployFollowup().Match(text.Replace("ـ", ""));
             if (!followup.Success) return null;
-            return new(lastProvider, followup.Groups["project"].Value.Trim());
+            var projectName = followup.Groups["project"].Value.Trim();
+            return new(lastProvider, projectName == "وصال" ? "wesal-platform" : projectName);
         }
         var project = request.Groups["project"].Value.Trim(' ', '"', '\'', '«', '»');
         return new(ParseProvider(request.Groups["provider"].Value), project);
@@ -38,7 +39,7 @@ internal sealed partial record ProjectDeploymentCommand(DeploymentProvider? Prov
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NaturalRedeploy();
 
-    [GeneratedRegex("""^(?:(?:بدي|بدّي|ممكن)\s+)?(?:(?:اعمل|أعمل|تعمل(?:لي|ي)?)\s+)?(?:ديبلوي|ريدبلوي|ريديبلوي|إعادة نشر|اعادة نشر|deploy|redeploy)(?:\s+(?:لمشروع|مشروع)\s+(?:فيهم|منهم|(?<project>[a-z0-9_-]+)))?[؟?.!]?$""",
+    [GeneratedRegex("""^(?:(?:بدي|بدّي|ممكن)\s+)?(?:(?:[اأ]عمل(?:لي|\s+لي)?|تعمل(?:لي|ي|\s+لي)?)\s+)?(?:ديبلوي|ريدبلوي|ريديبلوي|إعادة نشر|اعادة نشر|deploy|redeploy)(?:\s+(?:لمشروع|مشروع)\s+(?:فيهم|منهم|(?<project>[a-z0-9_-]+|وصال)))?[؟?.!]?$""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NaturalDeployFollowup();
 }

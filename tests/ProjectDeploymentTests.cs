@@ -33,6 +33,8 @@ public sealed class ProjectDeploymentTests
         Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, "akeela"),
             ProjectDeploymentCommand.Parse("بدي", "بدي اعمل ديبلوي لمشروع akeela", DeploymentProvider.Vercel));
         Assert.Null(ProjectDeploymentCommand.Parse("akeela", "akeela", DeploymentProvider.Vercel));
+        Assert.Equal(new ProjectDeploymentCommand(DeploymentProvider.Vercel, "wesal-platform"),
+            ProjectDeploymentCommand.Parse("اعمل", "اعمل لي ديبلوي لمشروع وصال", DeploymentProvider.Vercel));
     }
 
     [Fact]
