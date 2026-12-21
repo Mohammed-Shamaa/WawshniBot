@@ -84,6 +84,8 @@ builder.Services.AddRateLimiter(options =>
     }));
 });
 builder.Services.AddHttpClient<GeminiChatService>(client => client.Timeout = TimeSpan.FromSeconds(45));
+builder.Services.AddHttpClient<ProjectDeploymentService>(client => client.Timeout = TimeSpan.FromSeconds(20))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton<TelegramUserAuthorization>();
 builder.Services.AddSingleton<TelegramUserRepository>();
 builder.Services.AddSingleton<MoodleConnectionStatus>();

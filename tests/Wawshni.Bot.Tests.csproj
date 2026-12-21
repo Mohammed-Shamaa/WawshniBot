@@ -32,6 +32,8 @@
     <Compile Include="..\Security\DashboardPasswordHasher.cs" Link="Security\DashboardPasswordHasher.cs" />
     <Compile Include="..\Services\NeonDatabaseReadiness.cs" Link="Services\NeonDatabaseReadiness.cs" />
     <Compile Include="..\Handlers\MessageHandler.cs" Link="Handlers\MessageHandler.cs" />
+    <Compile Include="..\Handlers\ProjectDeploymentCommand.cs" Link="Handlers\ProjectDeploymentCommand.cs" />
+    <Compile Include="..\Services\ProjectDeploymentService.cs" Link="Services\ProjectDeploymentService.cs" />
     <Compile Include="..\Handlers\MoodleAssignmentMessageFormatter.cs" Link="Handlers\MoodleAssignmentMessageFormatter.cs" />
     <Compile Include="..\Handlers\MoodleStudyPlanner.cs" Link="Handlers\MoodleStudyPlanner.cs" />
     <Compile Include="..\Services\TelegramBotService.cs" Link="Services\TelegramBotService.cs" />

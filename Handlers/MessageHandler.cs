@@ -19,6 +19,7 @@ public sealed class MessageHandler(
     GeminiChatService geminiChat,
     MoodleSessionRepository sessions,
     IOptions<BotContactOptions> botContact,
+    ProjectDeploymentService deployments,
     ILogger<MessageHandler> logger)
 {
     private const long MaxImageBytes = 10 * 1024 * 1024;
@@ -33,6 +34,7 @@ public sealed class MessageHandler(
     private readonly ConcurrentDictionary<long, StudyView> _studyViews = new();
     private readonly ConcurrentDictionary<long, AssignmentSubmissionFlow> _assignmentSubmissionFlows = new();
     private readonly ConcurrentDictionary<long, MessageRelayFlow> _messageRelayFlows = new();
+    private readonly HashSet<int> _deploymentMessages = [];
     private const string RelayNoticeHeader = "📨 رسالة جديدة عبر وشوشني";
     internal const string AdministratorReplyHeader = "💌 رد من المهندس محمد:";
     internal const string AdministratorReplyNotice = AdministratorReplyHeader + "\nللرد، اختار Reply على هاي الرسالة واكتب ردّك.";
@@ -259,6 +261,15 @@ public sealed class MessageHandler(
         }
         if (isAdmin)
         {
+            if (message.Chat.Id == userId && message.ForwardOrigin == null && message.ViaBot == null
+                && message.ReplyToMessage == null && !_flows.ContainsKey(userId)
+                && !_assignmentSubmissionFlows.ContainsKey(userId)
+                && ProjectDeploymentCommand.Parse(command, messageText) is { } deployCommand)
+            {
+                await HandleProjectDeploymentAsync(deployCommand, message, reply, cancellationToken);
+                return;
+            }
+
             if (await HandleAdminCommandAsync(command, messageText, userId, message.Chat.Id, reply, adminRequest, cancellationToken))
                 return;
         }
@@ -1098,6 +1109,71 @@ public sealed class MessageHandler(
         await picker(callback.Message.Chat.Id, "اختار نوع الرسالة الجديدة التي تريد إيصالها:", choices, cancellationToken);
     }
 
+    private async Task HandleProjectDeploymentAsync(ProjectDeploymentCommand command, Message message,
+        Func<long, string, CancellationToken, Task> reply, CancellationToken token)
+    {
+        const string help = "اعرض المشاريع بـ /deploy_projects render أو /deploy_projects vercel. لإعادة النشر اكتب /redeploy vercel اسم-المشروع أو استخدم render.";
+        var chatId = message.Chat.Id;
+        if (command.Provider is not { } provider || command.Project == "")
+        {
+            await SafeReply(chatId, help, reply, token);
+            return;
+        }
+
+        try
+        {
+            if (provider == DeploymentProvider.GitHub)
+            {
+                var repositories = await deployments.ListGitHubRepositoriesAsync(token);
+                var result = repositories.Count > 0 ? "مستودعات GitHub المتاحة\n• " + string.Join("\n• ", repositories)
+                    : "ما ظهر أي مستودع للحساب ضمن صلاحيات المفتاح.";
+                await SafeReply(chatId, result, reply, token);
+                return;
+            }
+
+            var projects = await deployments.ListProjectsAsync(provider, token);
+            if (command.Project == null)
+            {
+                var result = projects.Count > 0 ? $"المشاريع المتاحة على {provider}\n" +
+                    string.Join("\n", projects.OrderBy(project => project.Name).Select(project => $"• {project.Name} ({project.Scope}) — {project.Id}"))
+                    : $"ما ظهر أي مشروع متاح على {provider}.";
+                await SafeReply(chatId, result, reply, token);
+                return;
+            }
+
+            var matches = projects.Where(project => string.Equals(project.Name, command.Project, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(project.Id, command.Project, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches.Length != 1)
+            {
+                var result = matches.Length == 0 ? $"ما لقيت مشروع بالاسم «{command.Project}» على {provider}."
+                    : "في أكثر من مشروع بنفس الاسم. استخدم معرّف المشروع حتى أحدّد المطلوب.";
+                await SafeReply(chatId, result + "\n" + help, reply, token);
+                return;
+            }
+
+            // Telegram can redeliver a message. Never repeat a deployment POST for the same update in this process.
+            lock (_deploymentMessages)
+            {
+                if (_deploymentMessages.Contains(message.MessageId)) return;
+                if (_deploymentMessages.Count >= 256) _deploymentMessages.Remove(_deploymentMessages.Min());
+                _deploymentMessages.Add(message.MessageId);
+            }
+            var project = matches[0];
+            var deploy = await deployments.RedeployAsync(provider, project, token);
+            await SafeReply(chatId, $"✅ {provider} استلم طلب إعادة نشر «{project.Name}».\nمعرّف النشر {deploy.Id}"
+                + (deploy.Status == null ? "" : $"\nالحالة الحالية {deploy.Status}"), reply, token);
+        }
+        catch (DeploymentCommandException exception)
+        {
+            await SafeReply(chatId, exception.Message, reply, token);
+        }
+        catch (Exception exception) when (!token.IsCancellationRequested)
+        {
+            logger.LogWarning("Project deployment command failed on {Provider} ({ExceptionType}).", provider, exception.GetType().Name);
+            await SafeReply(chatId, $"تعذّر التحقق من نتيجة الطلب على {provider}. راجع لوحة المنصة قبل إعادة الطلب.", reply, token);
+        }
+    }
+
     private async Task<bool> HandleAdminCommandAsync(string command, string messageText, long adminId, long chatId,
         Func<long, string, CancellationToken, Task> reply,
         Func<long, string, Guid, CancellationToken, Task> adminRequest,
@@ -1113,7 +1189,7 @@ public sealed class MessageHandler(
                 await SafeReply(chatId, "لوحة إدارة وشوشني: https://wawshnibot.onrender.com/admin\nسجّل الدخول باسم المستخدم وكلمة المرور اللذين أعددتهما في إعدادات Render.", reply, cancellationToken);
                 return true;
             case "/help":
-                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> — ثم أرسل الرد، أو أضف نص الرد بعد المعرّف\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
+                await SafeReply(chatId, "أوامر المسؤول:\n/start — ترحيب\n/admin — فتح لوحة الإدارة\n/deploy_projects render|vercel — عرض المشاريع\n/redeploy render|vercel <project> — إعادة نشر مشروع\n/github_repos — مستودعات GitHub\n/link — ربط Moodle\n/status — حالة الربط\n/my_courses — المساقات\n/my_assignments — اختيار مساق لعرض الواجبات\n/my_exams — اختيار مساق لعرض الاختبارات\n/all_exams — عرض اختبارات جميع المساقات\n/my_week — المطلوب خلال السبعة أيام القادمة\n/reset_chat — مسح سياق المحادثة مع المساعد\n/logout — فصل Moodle\n/pending_users — الطلبات المعلقة\n/users — إحصاءات المستخدمين\n/approve <telegram_user_id> — قبول طلب معلق أو إعادة اعتماد مرفوض\n/reject <telegram_user_id> — رفض طلب معلق فقط\n/revoke <telegram_user_id> — سحب اعتماد مستخدم معتمد\n/reply <telegram_user_id> — ثم أرسل الرد، أو أضف نص الرد بعد المعرّف\n\nللرد السريع، اضغط Reply على رسالة المرسل المنسوخة، أو قل «بدي أرد على الرسالة» ثم أرسل الرد.\nتقدر كمان تطلب مهام Moodle بطريقتك، مثل «بدي أربط Moodle»، «ورجيني واجباتي»، أو «شو امتحاناتي؟». " + ImageAnalysisHelp + " لا ترسل كلمات مرور أو بيانات حساسة؛ تُرسل الرسائل العادية إلى خدمة المساعد. ", reply, cancellationToken);
                 return true;
             case "/pending_users":
                 var pending = await users.GetPendingAsync(cancellationToken);

@@ -30,6 +30,16 @@ ConnectionStrings__DefaultConnection
 
 Do not use the Neon Data API REST URL here. Keep the URI private. Locally, the Neon CLI can refresh `.env.local` with `neon env pull`; make `DATABASE_URL` available to the process or set `ConnectionStrings__DefaultConnection` in the shell.
 
+## Deployment commands in Telegram
+
+On the Wawshni Render service, set the secret environment variables for the providers you want to connect:
+
+- `Deployments__RenderApiKey` grants access to list and deploy the services visible to that Render key.
+- `Deployments__VercelToken` grants access to list and redeploy projects within the token's scope. Optionally set `Deployments__VercelTeamId` for a single team. Otherwise Wawshni discovers the teams available to the token.
+- `Deployments__GitHubToken` enables `/github_repos` for the account's repositories. A fine-grained token with Metadata read permission is sufficient.
+
+In the configured administrator's private Telegram chat, send `/deploy_projects render` or `/deploy_projects vercel` to get names and IDs. To redeploy, send `/redeploy vercel akeela` or «بدي تعملي ريدبلوي لمشروع akeela في فيرسيل». The name must match one project on the selected provider. Use its ID when names repeat. Render starts a standard manual deploy using the service's configured source. Vercel rebuilds the deployment currently assigned to Production. Wawshni reports the deploy ID when the provider accepts the request.
+
 ## Render Web Service
 
 The GitHub repository root is the project root. Create a Docker Web Service from the repository and leave the root directory empty (repository root). The `Dockerfile` is at that root. Add:
